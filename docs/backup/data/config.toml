@@ -1,0 +1,13 @@
+# Tabby 服务配置
+# 说明见 https://tabby.tabbyml.com/docs/configuration
+
+# 匿名使用统计默认开启，由环境变量 TABBY_DISABLE_USAGE_COLLECTION 控制
+#（已在 launchd plist 中设为 1 关闭），config.toml 中无对应字段。
+
+# 代码库列表。本地路径需用 file:// 前缀。
+# 远程仓库用 https://github.com/... 等 URL。
+repositories = [
+    { git_url = "file:///Users/vincent/workspace/90_PROJECTS/vgame/leisure", name = "leisure" },
+    { git_url = "file:///Users/vincent/workspace/16_AI/tabby", name = "tabby" },
+    { git_url = "file:///Users/vincent/workspace/90_PROJECTS/chain/chainEth", name = "chainEth" },
+]

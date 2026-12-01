@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "tabby": {
+      "type": "streamable-http",
+      "url": "http://localhost:9080/mcp/tabby",
+      "headers": {
+        "Authorization": "Bearer <把 mcp-token.txt 的内容粘到这里>"
+      }
+    },
+    "tabby-leisure": {
+      "type": "streamable-http",
+      "url": "http://localhost:9080/mcp/leisure",
+      "headers": {
+        "Authorization": "Bearer <同上>"
+      }
+    }
+  }
+}

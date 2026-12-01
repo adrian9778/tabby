@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.tabbyml.tabby</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/homebrew/bin/tabby</string>
+        <string>serve</string>
+        <string>--device</string>
+        <string>metal</string>
+        <string>--model</string>
+        <string>Qwen2.5-Coder-1.5B</string>
+        <string>--chat-model</string>
+        <string>Qwen2.5-Coder-1.5B-Instruct</string>
+        <string>--port</string>
+        <string>9080</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>TABBY_ROOT</key>
+        <string>/Users/vincent/data/tabby/data</string>
+        <key>TABBY_DISABLE_USAGE_COLLECTION</key>
+        <string>1</string>
+        <key>TABBY_MCP_TOKEN</key>
+        <string>2a025d4fd7226c54d78297bc7986bc1d91e17ec3c9ba7d6e5e200d7d0a527d0a</string>
+        <key>TABBY_EMBEDDING_ENABLED</key>
+        <string>yes</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/vincent/data/tabby</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+
+    <key>StandardOutPath</key>
+    <string>/Users/vincent/data/tabby/data/logs/tabby.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/vincent/data/tabby/data/logs/tabby.log</string>
+</dict>
+</plist>
