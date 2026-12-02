@@ -109,7 +109,67 @@ launchctl bootout "$GUI_ID/$LABEL" 2>/dev/null || launchctl unload -w "$PLIST"
 
 ---
 
-## 4. 配置文件 `data/config.toml`
+## 4. 从 plist 还原的完整启动命令（命令行直接跑）
+
+把 plist 的 `ProgramArguments` 与 `EnvironmentVariables` 原样还原成一条前台命令，用于手动调试。
+launchd 实际执行的是：
+
+- `ProgramArguments`：`/opt/homebrew/bin/tabby serve --device metal --model Qwen2.5-Coder-1.5B --chat-model Qwen2.5-Coder-1.5B-Instruct --port 9080`
+- `EnvironmentVariables`：`TABBY_ROOT` / `TABBY_DISABLE_USAGE_COLLECTION` / `TABBY_EMBEDDING_ENABLED` / `TABBY_MCP_TOKEN` / `PATH`
+
+### 完整命令（前台运行）
+
+```bash
+cd ~/data/tabby
+
+TABBY_ROOT="$HOME/data/tabby/data" \
+TABBY_DISABLE_USAGE_COLLECTION=1 \
+TABBY_EMBEDDING_ENABLED=yes \
+TABBY_MCP_TOKEN="$(cat ~/data/tabby/mcp-token.txt)" \
+PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+/opt/homebrew/bin/tabby serve \
+  --device metal \
+  --model Qwen2.5-Coder-1.5B \
+  --chat-model Qwen2.5-Coder-1.5B-Instruct \
+  --port 9080
+```
+
+- `TABBY_MCP_TOKEN` 从 `mcp-token.txt` 读入（已核对与 plist 里的值一致），避免把明文令牌落到 shell 历史或文档。
+- 这条是**前台运行**（占住终端、日志走 stdout），适合手动调试；日常仍用 launchd 托管（`./start-tabby.sh`）拿崩溃重启与开机自启。
+
+### 最小可跑版本（令牌仅 MCP 鉴权用，可省）
+
+```bash
+TABBY_ROOT="$HOME/data/tabby/data" \
+TABBY_EMBEDDING_ENABLED=yes \
+/opt/homebrew/bin/tabby serve --device metal \
+  --model Qwen2.5-Coder-1.5B \
+  --chat-model Qwen2.5-Coder-1.5B-Instruct \
+  --port 9080
+```
+
+### 从 plist 自动生成命令（不手抄参数）
+
+```bash
+cd ~/data/tabby
+PLIST="$PWD/com.tabbyml.tabby.plist"
+
+# 取 ProgramArguments 数组拼成命令
+ARGS=$(plutil -convert json -o - "$PLIST" \
+  | python3 -c 'import json,sys; a=json.load(sys.stdin)["ProgramArguments"]; print(" ".join(a))')
+
+# 注入环境变量（令牌从文件读，不用 plist 里的明文）
+export TABBY_ROOT="$HOME/data/tabby/data"
+export TABBY_DISABLE_USAGE_COLLECTION=1
+export TABBY_EMBEDDING_ENABLED=yes
+export TABBY_MCP_TOKEN="$(cat ~/data/tabby/mcp-token.txt)"
+
+eval "$ARGS"
+```
+
+---
+
+## 5. 配置文件 `data/config.toml`
 
 配置文件用**内联表**声明代码库；本地路径必须带 `file://` 前缀。
 
@@ -123,7 +183,7 @@ repositories = [
 
 - `name` 是库的友好显示名，同时决定 MCP 子路径 slug（`/mcp/<name>`）。改名会改 MCP URL。
 - 当前已配置三个库：`leisure`、`tabby`、`chainEth`。
-- `name` 只在**从本 fork 编译的二进制**里生效；Homebrew 官方构建会忽略它（见第 6 节）。
+- `name` 只在**从本 fork 编译的二进制**里生效；Homebrew 官方构建会忽略它（见第 7 节）。
 - 数组顺序决定 `source_id`（`config_index_to_id(index)` = 数组下标），调整顺序会重排 id。
 - 改前先备份：`cp data/config.toml docs/backup/config.toml.bak-$(date +%Y%m%d-%H%M%S)`。
 
@@ -131,7 +191,7 @@ repositories = [
 
 ---
 
-## 5. 验证服务是否就绪
+## 6. 验证服务是否就绪
 
 ```bash
 # 1) HTTP 根路径（200/3xx 即进程活着）
@@ -152,7 +212,7 @@ tail -f ~/data/tabby/data/logs/tabby.log
 
 ---
 
-## 6. 重新编译并部署自定义二进制
+## 7. 重新编译并部署自定义二进制
 
 改过源码（分支 `adrian`）后要让服务真正生效，必须**重新编译**并**覆盖 Homebrew Cellar 里的二进制**——launchd 跑的是 `/opt/homebrew/bin/tabby`，不是 `target/` 下的产物。
 
@@ -172,7 +232,7 @@ chmod u+w "$BIN"
 cp /Users/vincent/workspace/16_AI/tabby/target/debug/tabby "$BIN"
 ls -l "$BIN"     # 记下 mtime，重启后用于比对
 
-# 4) 重启并验证（见第 5 节）
+# 4) 重启并验证（见第 6 节）
 ./start-tabby.sh --reload
 ```
 
@@ -181,7 +241,7 @@ ls -l "$BIN"     # 记下 mtime，重启后用于比对
 
 ---
 
-## 7. MCP 接入
+## 8. MCP 接入
 
 ### 端点
 
@@ -222,7 +282,7 @@ python3 ~/data/tabby/tabby-mcp-proxy.py http://localhost:9080/mcp/tabby
 
 ---
 
-## 8. 模型管理
+## 9. 模型管理
 
 当前 plist 指定的模型与磁盘路径：
 
@@ -236,7 +296,7 @@ python3 ~/data/tabby/tabby-mcp-proxy.py http://localhost:9080/mcp/tabby
 
 ---
 
-## 9. 备份与回滚
+## 10. 备份与回滚
 
 ### 回滚二进制
 
@@ -260,7 +320,7 @@ cp docs/backup/com.tabbyml.tabby.<时间戳>.plist ~/Library/LaunchAgents/com.ta
 
 ---
 
-## 10. 已知陷阱
+## 11. 已知陷阱
 
 | 陷阱 | 后果 | 正解 |
 |---|---|---|
@@ -285,7 +345,7 @@ du -sh ~/data/tabby/data/index
 
 ---
 
-## 11. 备注：源码改动与分支
+## 12. 备注：源码改动与分支
 
 - 源码改动走 `adrian` 分支；**绝不提交或推送令牌**。
 - 编译产物落 `target/debug/tabby`（或 `target/release/`），部署到 Cellar 才被 launchd 执行。

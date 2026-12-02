@@ -1,0 +1,411 @@
+# 专题：模型下载全流程（从 `serve` 的 `load_model` 到 GGUF 落盘）
+
+> **代码基准**：`adrian@2df0687500ecc5f0af580d24e4f7e722724f39e5`；工作区含未提交改动 `docs/readme.md`（属本地运维说明，与本文主题源码无关）；核实日期：2026-12-02。
+> **范围**：覆盖 `tabby serve` 启动期自动下载、`tabby download` 子命令、URL 生成、下载/校验/重试、落盘位置、分支与失败。**不覆盖**：模型加载进 llama.cpp（`llama-cpp-server` 如何起进程）、推理请求路径、索引系统。
+> **术语约定**：GGUF = llama.cpp 使用的单文件量化模型权重格式；partition = 大模型被切成若干片（`model-00001-of-00005.gguf` …）；FIM = Fill-in-the-Middle 代码补全。
+
+---
+
+## 0. 结论速览
+
+### 0.1 这项能力现在能做什么
+
+Tabby 的模型下载解决「**模型权重不在本地时，自动（或手动）从远端拉到本地磁盘**」这件事。它被两条路径触发：
+
+1. **`tabby serve` 启动时自动触发**：服务启动前，只要 `config.toml` 里某个模型槽位是 `Local`（本地模型）且本地没有对应文件，`load_model` 就会按槽位逐个把模型下载下来；下载完成后才继续起 Web 服务。
+2. **`tabby download --model <model-id>` 手动触发**：提前预下载某个模型，`serve` 起来就不用再等。
+
+完成后，模型权重落在 `<models_dir>/<registry>/<name>/ggml/model-00001-of-NNNNN.gguf`，并伴随一个 `tabby.json`（记录该模型的模板与下载地址元数据）。
+
+### 0.2 关键结论、适用范围与不做什么
+
+| # | 结论 | 说明 |
+|---|---|---|
+| 1 | 下载源不是写死的，而是**从注册表 `models.json` 取 URL** | 注册表从 `https://raw.githubusercontent.com/<registry>/registry-tabby/main/models.json` 拉取，本地有缓存 |
+| 2 | URL 通过 **`filter_download_address`** 生成 | 在模型声明的多个候选地址里，挑「包含下载主机」的那个；可被环境变量替换为镜像 |
+| 3 | 落盘目录 = `<TABBY_ROOT>/models/<registry>/<name>/ggml/` | 除非设置了 `TABBY_MODEL_CACHE_ROOT` |
+| 4 | 文件名固定为 `model-00001-of-NNNNN.gguf` 序列 | 片数由 `partition_urls` 长度决定 |
+| 5 | 已存在文件默认**不重下**（`prefer_local_file=true`） | 完整性靠 SHA-256 校验，校验失败才重下 |
+| 6 | 断点续传 | 下载目标是 `.tmp` 中间文件，已存在则 `Range` 续传；完成后 rename 成正式名 |
+| 7 | 失败会**重试**（指数退避 + 抖动） | 每个分片最多 3 次尝试，之后 `panic` |
+| 8 | 只下载**本地（Local）**模型 | `Http` 模型（外接 API）不经过此流程 |
+
+**适用范围**：本地 GGUF 模型（`ModelConfig::Local`）。**不做什么**：不下载外接 HTTP 模型的权重（那是外部服务的事）；不做多卡/多节点分发。
+
+---
+
+## 1. 生产视角：实际怎么用、会得到什么
+
+### 1.1 参与者、真实入口与前置条件
+
+**项目形态**：常驻服务（`tabby serve`）+ CLI 工具（`tabby download`）。
+
+| 项 | 内容 |
+|---|---|
+| 触发入口 1 | `tabby serve ...` 启动命令（**服务启动期**，自动） |
+| 触发入口 2 | `tabby download --model <model-id> [--prefer-local-file]`（**手动**） |
+| 操作者 | 运维/开发者（手动路径）；`serve` 进程自身（自动路径） |
+| 前置条件 | `TABBY_ROOT` 已指向数据目录（不设则回退 `~/.tabby`）；模型 ID 必须存在于注册表 |
+| 需要的资料 | 模型 ID（如 `Qwen2.5-Coder-1.5B`）或 `config.toml` 里已配好的 `model_id` |
+| 外部依赖 | 能访问注册表（`raw.githubusercontent.com`）和下载主机（默认 `huggingface.co`，可用镜像替换） |
+| 可见结果 | 权重文件落盘 + `tabby.json`；`serve` 路径下载完成后才起服务；手动路径打印 `model '<model-id>' is ready`（这是 `download.rs` 的 log 格式串，`{}` 处被替换成实际模型 ID） |
+
+### 1.2 生产主流程图
+
+```mermaid
+flowchart TD
+    A[tabby serve 启动] --> B{load_model 遍历三个槽位}
+    B --> C[completion / chat / embedding 槽位是 Local 吗]
+    C -- 否 Http 或空 --> Z[跳过，不下载]
+    C -- 是 Local --> D[download_model_if_needed]
+    D --> E{本地路径存在吗}
+    E -- 是 已存在的本地文件 --> Z2[当作本地模型加载, 不下载]
+    E -- 否 --> F[download_model 解析 model_id]
+    F --> G[拉取/读注册表 models.json]
+    G --> H[filter_download_address 生成下载URL]
+    H --> I{本地已下载且完整性通过?}
+    I -- 是 全部存在+sha256匹配 --> Z3[直接用, 不重下]
+    I -- 否 --> J[删旧目录 → 建目录 → 保存 tabby.json]
+    J --> K[逐分片下载 校验 重试]
+    K --> L[全部成功]
+    L --> M[继续启动 Web 服务]
+    K -- 任一失败且重试耗尽 --> X[panic 进程退出]
+
+    subgraph 手动路径
+    T[tabby download --model X] --> F
+    end
+```
+
+### 1.3 输入、处理环节、输出与接收方
+
+| 环节 | 输入 | 处理 | 输出 | 接收方 |
+|---|---|---|---|---|
+| 槽位判断 | `config.toml` 的 `model.completion/chat/embedding` | 只处理 `Local` 变体 | 需要下载的 `model_id` + `ModelKind` | `download_model_if_needed` |
+| 本地存在判断 | `model_id` 字符串 | `fs::metadata(model_id)` 是否为文件 | 是→跳过；否→下载 | 分发 |
+| 注册表解析 | `model_id` | `parse_model_id` 拆成 `(registry, name)` | 注册表名 + 模型名 | `ModelRegistry` |
+| 注册表加载 | 注册表名 | 远端拉取 `models.json`，失败回退本地缓存 | `Vec<ModelInfo>` | `filter_download_address` |
+| URL 生成 | `ModelInfo` | 挑含下载主机的地址，可换镜像 | `Vec<(Option<url>, sha256)>` | 下载循环 |
+| 完整性检查 | 磁盘文件 + sha256 | 逐片 `HashChecker` | 匹配→跳过；不匹配→重下 | 下载循环 |
+| 下载 | url + 目标目录 + sha256 | `HTTPSHandler::get` 断点续传 | 权重文件 | `<model_dir>/ggml/` |
+| 收尾 | — | rename `.tmp`→正式名 | 正式 `.gguf` 文件 | 磁盘 |
+
+### 1.4 业务分支、异常表现、重复操作与边界
+
+| 情况 | 表现 |
+|---|---|
+| 模型已全部下载且 sha256 匹配 | 直接复用，**不重新下载**（`prefer_local_file=true` 时连校验都跳过，直接返回） |
+| 文件存在但校验不匹配 | 打警告「Checksum doesn't match ... re-downloading」，删除旧目录后重下 |
+| 候选 URL 里没有任何一个匹配下载主机 | `bail!("No download URLs available for <registry>/<name>")`，进程 panic |
+| 模型 ID 不在注册表 | `get_model_info` panic，提示去 registry-tabby 查正确 ID |
+| 单分片下载失败（HTTP 错误/校验失败） | 指数退避重试（100ms 起、jitter、最多 3 次），耗尽后 panic |
+| 模型目录首次不存在 | 忽略 `NotFound`，正常创建 |
+| 本地路径是普通文件（非模型 ID） | 不下载，当作已存在本地模型加载（`download_model_if_needed` 的 `metadata` 分支） |
+| 旧版 `ggml/model.gguf`（单文件遗留） | 自动 rename 成 `model-00001-of-00001.gguf`（迁移） |
+
+### 1.5 一次真实操作示例
+
+**自动路径（本机实测配置）**：`config.toml` 配 `--model Qwen2.5-Coder-1.5B`，`serve` 启动：
+
+1. `load_model` 看到 `completion` 槽位是 `Local(Qwen2.5-Coder-1.5B)` → 调 `download_model_if_needed("Qwen2.5-Coder-1.5B", Completion)`。
+2. `fs::metadata("Qwen2.5-Coder-1.5B")` 不是本地文件 → 调 `download_model`。
+3. `parse_model_id` 拆出 `("TabbyML", "Qwen2.5-Coder-1.5B")`（无 `/` 时默认注册表 `TabbyML`）。
+4. 注册表返回 `ModelInfo`：`partition_urls=[{urls:["https://huggingface.co/ikw/Qwen2.5-Coder-1.5B-GGUF/resolve/main/qwen2.5-coder-1.5b-q8_0.gguf"], sha256:"116f205c..."}]`。
+5. `filter_download_address` 挑出 huggingface.co 那条（1 个分片）。
+6. 目录不存在 → 删除(忽略 NotFound) → 建 `<models_dir>/TabbyML/Qwen2.5-Coder-1.5B/ggml/` → 写 `tabby.json`。
+7. 下载到 `.../ggml/model-00001-of-00001.gguf.tmp`，sha256 校验通过后 rename 成 `model-00001-of-00001.gguf`。
+8. 下一槽位 chat `Qwen2.5-Coder-1.5B-Instruct` 同法；embedding 槽位 `Nomic-Embed-Text` 在 `TABBY_EMBEDDING_ENABLED=yes` 时同样下载。
+
+**手动路径**：`tabby download --model Qwen2.5-Coder-1.5B-Instruct` → 同一流程（`kind=None`，跳过类型校验），完成后打印 `model 'Qwen2.5-Coder-1.5B-Instruct' is ready`。
+
+**失败表现示例**：断网或主机不可达 → 每个分片重试 3 次后进程 `panic`，`serve` 不会起 Web 服务；日志可见「Fetching '...' failed: Server returned ... HTTP status」。
+
+---
+
+## 2. 开发视角：当前代码怎样实现
+
+### 2.1 实现地图：进程、入口、注册点、核心源码与测试
+
+| 角色 | 文件与符号 |
+|---|---|
+| CLI 入口（子命令分发） | `crates/tabby/src/main.rs` · `enum Commands`（`Serve`/`Download`）`+0`；`fn main` `+0`，匹配在 `+16` |
+| 下载子命令参数 | `crates/tabby/src/download.rs` · `struct DownloadArgs` `+0`；`main` `+0` |
+| serve 启动期触发 | `crates/tabby/src/serve.rs` · `pub async fn main` `+0`（`load_model(&config)` 在 `+3`）；`async fn load_model` `+0` |
+| 服务层「按需下载」 | `crates/tabby/src/services/model/mod.rs` · `pub async fn download_model_if_needed` `+0` |
+| 下载核心库 | `crates/tabby-download/src/lib.rs` · `download_model` `+0`、`download_model_impl` `+0`、`download_file` `+0`、`filter_download_address` `+0`、`get_download_host` `+0`、`get_huggingface_mirror_host` `+0`、`enum ModelKind` `+0`、`validate_model_kind` `+0` |
+| URL/目录/迁移 | `crates/tabby-common/src/registry.rs` · `parse_model_id` `+0`、`impl ModelRegistry`（`new`/`get_model_dir`/`get_model_store_dir`/`get_model_entry_path`/`migrate_legacy_model_path`/`save_model_info`/`get_model_info`）、`load_remote_registry` `+0`、`load_local_registry` `+0` |
+| 路径解析 | `crates/tabby-common/src/path.rs` · `tabby_root()` `+0`、`models_dir()` `+0` |
+| 配置开关 | `crates/tabby-common/src/config.rs` · `is_embedding_service_enabled` `+0`、`enum ModelConfig` `+0`、`struct LocalModelConfig` `+0` |
+| 下载/校验/续传 | `crates/aim-downloader/src/https.rs` · `HTTPSHandler::get` `+0`、`_get` `+0`；`hash.rs` · `HashChecker::check` `+0`；`io.rs` · `get_output` `+0` |
+| 单元测试 | `crates/tabby-download/src/lib.rs` `#[cfg(test)]`（`filter_download_address` 的 8 个用例）；`registry.rs` `test_model_migration`；`hash.rs` 3 用例 |
+
+### 2.2 技术前置条件：配置、依赖、初始化、权限与数据
+
+**环境变量（影响本流程）**
+
+| 变量 | 默认值 | 读取点 | 作用 |
+|---|---|---|---|
+| `TABBY_ROOT` | `~/.tabby` | `path.rs` `tabby_root()` `+0` | 数据根目录 |
+| `TABBY_MODEL_CACHE_ROOT` | 无 | `path.rs` `models_dir()` `+0` | 设置则**覆盖**模型目录（模型独立于数据根） |
+| `TABBY_DOWNLOAD_HOST` | `huggingface.co` | `tabby-download` `get_download_host()` `+0` | 决定从哪个主机选 URL |
+| `TABBY_HUGGINGFACE_HOST_OVERRIDE` | 无 | `get_huggingface_mirror_host()` `+0` | 把 URL 里的 `huggingface.co` 替换成镜像 |
+| `TABBY_EMBEDDING_ENABLED` | 未设=关 | `config.rs` `is_embedding_service_enabled()` `+0` | 只有 `=yes` 才会下载/加载 embedding 槽位 |
+
+**注册表数据（`models.json`）**
+
+- 远端：`https://raw.githubusercontent.com/<registry>/registry-tabby/main/models.json`（`registry.rs` `load_remote_registry` `+0`）。
+- 本地缓存：`<models_dir>/<registry>/models.json`（`models_json_file` `+0`）。
+- 结构：`Vec<ModelInfo>`；`ModelInfo{ name, prompt_template, chat_template, urls, sha256, partition_urls }`（`registry.rs` `+0`）。
+
+**依赖**：`reqwest`（HTTP）、`tokio-retry`（重试，workspace 版本 0.3.0）、`sha2`（SHA-256）、`aim-downloader`（vendored 下载器，`crates/aim-downloader`）。
+
+### 2.3 真实调用链与关键源码锚点
+
+```text
+tabby serve
+  └─ serve::main +3 ──▶ load_model (serve.rs +0)
+        ├─ config.model.completion is Local ──▶ download_model_if_needed(model_id, Completion)
+        ├─ config.model.chat      is Local ──▶ download_model_if_needed(model_id, Chat)
+        └─ is_embedding_service_enabled() && model.embedding is Local
+                                        ──▶ download_model_if_needed(model_id, Embedding)
+              └─ (services/model/mod.rs) download_model_if_needed +0
+                    ├─ fs::metadata(model_id) 为文件? → 是: 本地加载; 否:
+                    └─ download_model(model_id, prefer_local_file=true, Some(kind))
+                          └─ (tabby-download) download_model +0
+                                ├─ parse_model_id (registry.rs +0) → (registry, name)
+                                ├─ ModelRegistry::new(registry) +0
+                                │     ├─ load_remote_registry(registry) +0  ← 远端 models.json
+                                │     └─ 失败→ load_local_registry(registry) +0  ← 本地 models.json
+                                ├─ validate_model_kind(kind, model_info) +0  (kind=None 时跳过)
+                                └─ download_model_impl(registry, name, prefer_local_file) +0
+                                      ├─ registry.get_model_info(name) +0
+                                      ├─ registry.migrate_legacy_model_path(name) +0
+                                      ├─ filter_download_address(model_info) +0   ← URL 生成
+                                      ├─ [存在性检查] get_model_store_dir 逐片 metadata
+                                      ├─ [完整性检查] HashChecker::check 逐片
+                                      ├─ remove_dir_all + create_dir_all + save_model_info
+                                      └─ 逐分片: Retry::spawn(ExponentialBackoff(100ms).map(jitter).take(2),
+                                                                    download_file(...))
+                                            └─ download_file +0
+                                                  ├─ 目标 = <dir>/<filename>; 中间 = <target>.tmp
+                                                  ├─ HTTPSHandler::get(url, tmp, bar, sha256) (https.rs +0)
+                                                  │     ├─ _get: Range 续传 + 写文件 + 进度条
+                                                  │     └─ HashChecker::check(tmp, sha256)
+                                                  └─ fs::rename(tmp, fullpath)
+```
+
+### 2.4 URL 如何生成（`filter_download_address`）
+
+这是「如何生成 URL」的核心，逻辑在 `tabby-download/src/lib.rs` `filter_download_address` `+0`（`+0`=第 21 行）：
+
+**选择规则**
+
+1. 读 `get_download_host()`（默认 `huggingface.co`，可由 `TABBY_DOWNLOAD_HOST` 覆盖）。
+2. 若 `ModelInfo.urls` 非空：在 `urls` 里找**第一个包含下载主机**的地址（`find(|f| f.contains(&download_host))`）。
+3. 若 `urls` 为空：改用 `partition_urls`，**逐分片**各自找第一个包含下载主机的地址。
+4. 选中后，若设了 `TABBY_HUGGINGFACE_HOST_OVERRIDE`，把 URL 中的 `huggingface.co` 子串替换成镜像主机。
+5. 返回值是 `Vec<(Option<String>, String)>`：每项 = `(最终URL, 该片 sha256)`。若没找到含下载主机的地址，`Option` 为 `None`（后续会 bail）。
+
+**关键点**
+
+- `urls` 优先于 `partition_urls`（一个模型要么整体一个 URL，要么被切成多个分片；`partition_urls` 有值时 `urls` 通常为空）。
+- 匹配是**子串匹配**（`contains`），不是精确域名比较；所以 `https://huggingface.co/...` 能命中默认主机。
+- 镜像替换是**纯字符串 replace**，只影响包含 `huggingface.co` 的地址；其它主机地址不受影响。
+- 返回值里 `url.0` 为 `None` 的情况会在 `download_model_impl` 第 `+51` 处被拦下（`urls.iter().any(|url| url.0.is_none())` → bail）。
+
+**真实示例（本机 `models.json` 里的 Qwen2.5-Coder-1.5B）**
+
+```json
+"partition_urls": [
+  {"urls": ["https://huggingface.co/ikw/Qwen2.5-Coder-1.5B-GGUF/resolve/main/qwen2.5-coder-1.5b-q8_0.gguf"],
+   "sha256": "116f205cba3d96dfd6b6c1e37bef6149a6722c62687621200be218314eb2851b"}
+]
+```
+
+`filter_download_address` 结果：`[(Some("https://huggingface.co/ikw/Qwen2.5-Coder-1.5B-GGUF/resolve/main/qwen2.5-coder-1.5b-q8_0.gguf"), "116f205c...")]`（1 个分片）。
+若设 `TABBY_HUGGINGFACE_HOST_OVERRIDE=modelscope.cn`，URL 变成 `https://modelscope.cn/ikw/...`。
+
+### 2.5 下载后保存在哪里
+
+**路径公式**（`registry.rs` + `path.rs`）：
+
+```text
+模型目录   = models_dir()/<registry>/<name>
+存储目录   = 模型目录/ggml
+权重文件   = 存储目录/model-00001-of-<N>.gguf   (N = 分片总数)
+元数据文件 = 模型目录/tabby.json
+```
+
+其中：
+
+- `models_dir()`（`path.rs` `+0`）：`TABBY_MODEL_CACHE_ROOT` 若设置→用它；否则 `tabby_root().join("models")`。
+- `tabby_root()`（`path.rs` `+0`）：`TABBY_ROOT` 若设置→用它；否则 `~/.tabby`。
+- `get_model_store_dir`（`registry.rs` `+0`）= `get_model_dir(name).join("ggml")`。
+- 文件名由宏 `partitioned_file_name!(index, total)`（`tabby-download` `+0`）生成：`format!("model-{:05}-of-{:05}.gguf", index+1, total)`。
+- `get_model_entry_path`（`registry.rs` `+0`）：找 `model-00001-of-` 前缀的文件作为入口（llama.cpp 加载时用）。
+
+**本机实测落盘位置**（`TABBY_ROOT=~/data/tabby/data`，`TABBY_MODEL_CACHE_ROOT` 未设）：
+
+```
+~/data/tabby/data/models/TabbyML/Qwen2.5-Coder-1.5B/ggml/model-00001-of-00001.gguf
+~/data/tabby/data/models/TabbyML/Qwen2.5-Coder-1.5B/tabby.json
+~/data/tabby/data/models/TabbyML/Qwen2.5-Coder-1.5B-Instruct/ggml/model-00001-of-00001.gguf
+~/data/tabby/data/models/TabbyML/Nomic-Embed-Text/ggml/model-00001-of-00001.gguf
+```
+
+**`tabby.json` 内容**（`save_model_info` `+0` 写入）= 该模型的 `ModelInfo` 序列化（name、prompt_template/chat_template、sha256、partition_urls），供后续加载参考。
+
+### 2.6 下载、校验、续传与重试
+
+**下载（`download_file`，`tabby-download` `+0`）**：
+
+- 目标 `fullpath = <dir>/<filename>`；中间 `intermediate = fullpath + ".tmp"`。
+- 调 `HTTPSHandler::get(&url, &intermediate, &mut bar, expected_sha256)`。
+- 成功后 `fs::rename(intermediate, fullpath)`（原子改名，避免半截文件冒充正式文件）。
+
+**续传（`aim-downloader`）**：
+
+- `io::get_output`（`io.rs` `+0`）：目标 `.tmp` 已存在 → 以 append 打开并返回已有大小（`transferred = file_size`）；否则新建。
+- `_get`（`https.rs` `+0`）带 `Range: bytes=<transferred>-` 请求头；响应流式写入；进度条用 `WrappedBar`。
+- 鉴权：仅当 URL 解析出的密码不是 `anonymous` 时才加 `basic_auth`（`https.rs` `+16` 附近）。
+
+**校验（`HashChecker`，`hash.rs` `+0`）**：
+
+- `check(filename, expected_hash)`：`expected_hash` 非空时算 SHA-256 并比对；不匹配返回 `ValidateError::Sha256Mismatch`。
+- 在 `HTTPSHandler::get` 里 `_get` 成功后调用；`download_model_impl` 的完整性检查也复用它。
+
+**重试（`download_model_impl`，`tabby-download` `+0`）**：
+
+- `ExponentialBackoff::from_millis(100).map(jitter).take(2)` → 提供 **2 个退避延迟**（tokio-retry 语义：延迟数 = 重试次数），即**最多 3 次尝试**（首次 + 2 次重试）。
+- `Retry::spawn` 在**任何错误**下重试（`|_| true` 条件）。
+- 单分片重试耗尽 → `Retry::spawn` 返回 Err → `download_model_impl` 的 `?` 向上传播 → `download_model` 的 `.unwrap_or_else(handler)` → `panic!`。
+
+**错误归类（`download_file`，`tabby-download` `+0`）**：
+
+- `DownloadError::HttpError{name, code}` → `"Fetching '{name}' failed: Server returned {code} HTTP status"`
+- `DownloadError::Validate{source}` → `"Failed to validate '{source}'"`
+
+### 2.7 分支、失败处理与必须保持的规则
+
+**`download_model_impl` 的决策顺序**（`tabby-download` `+0`）：
+
+1. `get_model_info(name)`：不在注册表 → panic（提示去 registry-tabby 查）。
+2. `migrate_legacy_model_path(name)`：旧 `ggml/model.gguf` 存在 → rename 成 `model-00001-of-00001.gguf`。
+3. 算 URL 列表。
+4. 逐片检查 `get_model_store_dir/ggml/model-XXXXX-of-NNNNN.gguf` 是否已存在。
+5. **全存在 && `prefer_local_file`** → 直接 `return Ok(())`（最快路径，不校验）。
+6. **全存在 && !prefer_local_file** → 逐片 `HashChecker::check`；全匹配 → 返回；任一不匹配 → warn「re-downloading」。
+7. 任一 `url.0` 为 `None` → `bail!("No download URLs available for <registry>/<name>")`。
+8. `remove_dir_all(get_model_dir)`（NotFound 忽略）→ `create_dir_all(get_model_store_dir)` → `save_model_info(name)`。
+9. 逐分片下载（带重试）。
+
+**必须保持的规则**（改代码时勿破坏）：
+
+- 入口文件必须是 `model-00001-of-` 前缀（`GGML_MODEL_PARTITIONED_PREFIX`），llama.cpp 按它找入口。
+- `.tmp` 中间文件的存在性 = 断点续传的依据；删除它会丢进度，但不会丢数据正确性（校验兜底）。
+- `name` 的 slug 决定 MCP 子路径，但**模型下载与 MCP 子路径无关**（`name` 在此仅作目录名）。
+- `prefer_local_file=true` 是 `serve` 路径的语义（跳过校验只查存在）；`tabby download` 默认 `false`（会校验）。
+
+### 2.8 开发图、配置表与异常对照表
+
+**开发实现图**
+
+```mermaid
+flowchart TD
+    subgraph CLI
+    M[main.rs Commands]
+    end
+    M -- Serve --> S[serve.rs load_model +0]
+    M -- Download --> D[download.rs main +0]
+    S --> NS[services/model/mod.rs download_model_if_needed +0]
+    D --> DL[tabby-download download_model +0]
+    NS --> DL
+    DL --> PR[parse_model_id registry.rs +0]
+    DL --> MR[ModelRegistry::new +0]
+    MR --> RLR[load_remote_registry +0]
+    MR --> LLR[load_local_registry +0]
+    DL --> FA[filter_download_address +0]
+    DL --> DI[download_model_impl +0]
+    DI --> DF[download_file +0]
+    DF --> HG[HTTPSHandler::get https.rs +0]
+    HG --> HC[HashChecker::check hash.rs +0]
+    HG --> IO[io.rs get_output 续传 +0]
+    DI --> SD[get_model_store_dir registry.rs +0]
+    DI --> SI[save_model_info +0]
+```
+
+**配置/开关总表（影响本流程）**
+
+| 参数 | 类型 | 默认 | 读取点 | 改了会怎样 |
+|---|---|---|---|---|
+| `TABBY_ROOT` | env | `~/.tabby` | `path.rs tabby_root +0` | 换数据根，模型路径随之变 |
+| `TABBY_MODEL_CACHE_ROOT` | env | 无 | `path.rs models_dir +0` | 设了就**脱离**数据根，模型单独放 |
+| `TABBY_DOWNLOAD_HOST` | env | `huggingface.co` | `tabby-download get_download_host +0` | 决定从哪个候选主机挑地址 |
+| `TABBY_HUGGINGFACE_HOST_OVERRIDE` | env | 无 | `get_huggingface_mirror_host +0` | 把 huggingface.co 替换成镜像 |
+| `TABBY_EMBEDDING_ENABLED` | env | 关 | `config.rs is_embedding_service_enabled +0` | `=yes` 才下载 embedding 模型 |
+| `config.model.*.model_id` | toml | — | `serve.rs load_model +0` | 决定下载哪个模型 |
+| `--model`/`--chat-model` | CLI | 覆盖 config | `serve.rs merge_args +0` | 命令行覆盖 config.toml |
+
+**异常对照表**
+
+| 异常/失败 | 触发 | 代码锚点 | 表现 |
+|---|---|---|---|
+| `Invalid model_id` | 含 3+ 段 | `parse_model_id +0` | panic |
+| 注册表拉取+本地都失败 | 网络断 | `ModelRegistry::new +0` | panic「Failed to fetch model organization」 |
+| `Invalid model_id`（注册表无此名） | 名字打错 | `get_model_info +0` | panic，提示查 registry-tabby |
+| 类型校验失败 | 模型缺模板 | `validate_model_kind +0` | panic，提示选合适模型 |
+| `No download URLs available` | 主机不匹配 | `download_model_impl +0` | bail → panic |
+| 下载 HTTP 错误 | 404/5xx | `download_file +0` | 重试 3 次后 panic |
+| SHA-256 不匹配 | 下载损坏 | `HashChecker::check +0` | 重试；已存在时触发重下 |
+
+---
+
+## 3. 验证、缺口与后续修改
+
+### 3.1 代码回核与生产实测记录
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| `load_model` 三槽位遍历 | 代码回核 | `serve.rs load_model +0`（`+0`=235 行，遍历 236–248 行） |
+| `download_model_if_needed` 本地路径判断 | 代码回核 | `services/model/mod.rs +0`（83 行，metadata 分支在 84 行） |
+| URL 生成规则 | 代码回核 + 测试 | `tabby-download filter_download_address +0`；8 个单测覆盖多 URL/镜像/分片/主机 |
+| 落盘路径公式 | 代码回核 + 实测 | `registry.rs get_model_dir/get_model_store_dir`；本机 `~/data/tabby/data/models/TabbyML/*` 实测 |
+| 文件名序列 | 代码回核 | `partitioned_file_name!` 宏；本机 `model-00001-of-00001.gguf` 实测 |
+| 断点续传 | 代码回核 | `io.rs get_output +0`；`https.rs _get +0` Range 头 |
+| 重试次数 | 代码回核 | `ExponentialBackoff::from_millis(100).map(jitter).take(2)` → 最多 3 次 |
+| 本机三个模型的真实 URL/sha256 | 生产实测（只读） | `~/data/tabby/data/models/TabbyML/models.json` 与各 `tabby.json` |
+| 实际下载动作 | 未实测 | 本机模型已存在，未触发真实下载；`[待运行验证]` |
+
+### 3.2 已知缺口和待验证事项
+
+- 实际发起一次下载（清空某模型目录再 `tabby download`）验证真实 HTTP 行为与进度条输出 —— `[待运行验证]`。
+- 镜像替换（`TABBY_HUGGINGFACE_HOST_OVERRIDE`）在真实网络下的可用性未实测 —— `[待运行验证]`。
+- `TABBY_MODEL_CACHE_ROOT` 路径分支本机未设置，未实测 —— `[待运行验证]`。
+- 分片模型（>1 个 `model-0000X-of-N` 文件）的下载在现有三个模型上都不存在（均为 1 片），分片路径依赖单测，未走真实大模型 —— `[待运行验证]`。
+
+### 3.3 修改联动清单、源码索引与关联文档
+
+**改这里要同步/注意**
+
+- 改 `filter_download_address` → 同步 `tabby-download/src/lib.rs` 的 8 个单测（它们锁定了 URL 选择与镜像行为）。
+- 改文件名宏/入口前缀 → 同步 `GGML_MODEL_PARTITIONED_PREFIX`、`get_model_entry_path`、llama-cpp-server 的加载路径。
+- 改 `ModelInfo` 字段 → 同步 `models.json` 消费方与 `tabby.json` 序列化。
+- 改 `save_model_info` 位置/内容 → 同步文档与 `get_model_entry_path`。
+
+**源码索引（`文件:函数:行号`，供复核跳转）**
+
+- `crates/tabby/src/serve.rs:load_model:235`
+- `crates/tabby/src/services/model/mod.rs:download_model_if_needed:83`
+- `crates/tabby/src/download.rs:main:16`
+- `crates/tabby-download/src/lib.rs:download_model:196` / `download_model_impl:70` / `download_file:164` / `filter_download_address:21` / `get_download_host:13` / `get_huggingface_mirror_host:17` / `validate_model_kind:216`
+- `crates/tabby-common/src/registry.rs:parse_model_id:183` / `ModelRegistry::new:97` / `get_model_dir:114` / `get_model_store_dir:109` / `get_model_entry_path:120` / `migrate_legacy_model_path:135` / `save_model_info:165` / `get_model_info:172` / `load_remote_registry:42` / `load_local_registry:74`
+- `crates/tabby-common/src/path.rs:tabby_root:23` / `models_dir:44`
+- `crates/tabby-common/src/config.rs:is_embedding_service_enabled:156` / `ModelConfig:284` / `LocalModelConfig:347`
+- `crates/aim-downloader/src/https.rs:HTTPSHandler::get:19` / `_get:121`
+- `crates/aim-downloader/src/hash.rs:HashChecker::check:9` / `sha256sum:25`
+- `crates/aim-downloader/src/io.rs:get_output:29` / `get_output_file:3`
+
+**关联文档**
+
+- `docs/sourceReader/06-model-providers.md`（模型提供商集成，本章是它的下载深度展开）
+- `docs/readme.md`（本地安装/启停/模型目录实测）
+- `docs/sourceReader/03-core-crates.md`（tabby-download / tabby-common 归属）
