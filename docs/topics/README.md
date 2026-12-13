@@ -5,6 +5,7 @@
 | 专题 | 一句话定位 | 代码基准 | 状态 |
 |---|---|---|---|
 | [日志相关](topic-logging.md) | 四条并行日志通道：结构化日志(tracing)、事件日志(/v1/events)、Prometheus 指标、匿名遥测，外加子进程 stderr/下载进度条 | `adrian@fa25b1cf` | 完成 |
+| [MCP 代码搜索服务](topic-mcp-server.md) | 把每个 `[[repositories]]` 暴露成 `/mcp/{slug}` 端点：token 门禁、四个工具（找文件/正则/读 HEAD/语义搜）、响应预算、`source_id` 与索引对齐 | `adrian@3424897` | 完成 |
 | [serve 启动流程](topic-serve-startup.md) | `tabby serve` 从命令行解析到监听端口的启动链路与各子服务装配 | 见文首 | 完成 |
 | [一次对话的完整生命周期](topic-chat-lifecycle.md) | 用户发一条对话消息后，从接收请求到流式输出的服务、检索、鉴权、持久化全链路（OSS 直通 vs EE Answer Engine 双视角） | 当前工作区 HEAD | 完成 |
 | [模型下载](topic-model-download.md) | 模型文件的下载、校验与缓存落盘机制 | 见文首 | 完成 |

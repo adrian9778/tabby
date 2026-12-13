@@ -2,7 +2,7 @@
 
 ## 概述
 
-Tabby 的 Rust workspace 共包含 **14 个 crates**，分为以下功能域：
+Tabby 的 Rust workspace 共包含 **15 个 crates**，分为以下功能域：
 
 ```
 crates/
@@ -15,6 +15,7 @@ crates/
 ├── tabby-index               # Tantivy code + doc indexing
 ├── tabby-index-cli           # Index CLI tool
 ├── tabby-git                 # Git repository operations
+├── tabby-mcp-server          # Per-repository MCP code search endpoints
 ├── tabby-crawler             # Web content crawler
 ├── tabby-download            # Model download utility
 ├── aim-downloader            # Progress bar downloader (internal)
@@ -22,7 +23,7 @@ crates/
 └── sqlx-migrate-validate     # Migration validation helper
 ```
 
-`ls crates/` 实测正好这 14 个目录。根 `Cargo.toml` 的 `[workspace] members` 则是 18 个：这 14 个 + `ee/` 下 4 个 Rust crate（`tabby-webserver` `tabby-db` `tabby-db-macros` `tabby-schema`）；`ee/tabby-ui`、`ee/tabby-email` 不是 cargo crate，本章不涉及。
+`ls crates/` 实测正好这 15 个目录。根 `Cargo.toml` 的 `[workspace] members` 则是 19 个：这 15 个 + `ee/` 下 4 个 Rust crate（`tabby-webserver` `tabby-db` `tabby-db-macros` `tabby-schema`）；`ee/tabby-ui`、`ee/tabby-email` 不是 cargo crate，本章不涉及。
 
 ---
 
@@ -166,7 +167,7 @@ pub struct LocalModelConfig {
 
 | 类型 | 文件 | 用途 |
 |------|------|------|
-| `RepositoryConfig` | `config.rs` | Git URL → local dir mapping（`resolve_dir+0`：`file://` 用本地路径，否则落在 `repositories_dir()` 下） |
+| `RepositoryConfig` | `config.rs` | Git URL → local dir mapping；`name: Option<String>` 是可选显示名（缺省时回落 `resolve_dir_name`），`display_name+0` 取它、`dir+0` 用它算落盘目录 |
 | `ServerConfig` | `config.rs` | completion_timeout (default: 30s) |
 | `AnswerConfig` | `config.rs` | 只有 3 个字段：`code_search_params` / `presence_penalty` / `system_prompt` |
 | `EmbeddingConfig` | `config.rs` | embedding max_input_length (default: 5120) |
@@ -429,6 +430,46 @@ Git Repository → tree-sitter tags + 分块 → Tantivy inverted index (+ embed
 - **Index Ingestion**: 定期 clone/pull 新 commit、按 ref checkout 后重建索引（调用方是 `crates/tabby-index`，见 `code/repository.rs`）
 - **Code Browser** [EE]: web UI 中的代码浏览、`serve_git.rs` 的 git HTTP 服务
 - **Code Completion Context**: 补全请求链路里并不直接调用 tabby-git——`crates/tabby` 连 `tabby-git` 都没有依赖，它只查已经建好的 Tantivy 索引
+
+---
+
+## 3.8.1 crates/tabby-mcp-server — MCP Code Search Endpoints
+
+**职责**: 把 `config.toml` 里每个 `[[repositories]]` 暴露成一个独立的 MCP（Model Context Protocol）server，全部复用 Tabby 已监听的 HTTP 端口，靠 URL 子路径 `/mcp/{repository}` 区分。配置多个仓库时额外挂 `/mcp/all` 做跨仓库扇出。
+
+**完整机制见专题**: [MCP 代码搜索服务](../topics/topic-mcp-server.md)。
+
+### 关键约束
+
+| 约束 | 行为 | 源码 |
+|------|------|------|
+| 必须设 `TABBY_MCP_TOKEN` | 未设置时 `routes()` 直接返回空 `Router` 并打 warn，MCP 端点**整段不挂载**（Tabby 默认绑 `0.0.0.0`，无 token 等于公网裸奔） | `crates/tabby-mcp-server/src/lib.rs` · `routes+0` |
+| 认证方式是 `Authorization: Bearer <TABBY_MCP_TOKEN>` | 不匹配返回 401 + `Missing or invalid bearer token` | 同文件 · `require_token+0` |
+| slug 必须唯一 | 重复 slug 跳过并 warn，避免两个仓库抢同一路径 | 同文件 · `routes+0` |
+| `source_id` 必须与 scheduler 一致 | `config_index_to_id(index)` 复用 EE 后台每小时建索引时的 id，否则 `semantic_search` 查不到 | 同文件 · `Repo` 定义处 |
+
+### 四个工具
+
+| 工具 | 参数 | 行为 |
+|------|------|------|
+| `search_files` | `pattern`(必填) `limit`(默认 40，上限 200) | 模糊匹配路径，跨仓库用 round-robin 轮转合并 |
+| `grep` | `query`(必填) | 类 ripgrep 语法：裸文本=内容、`f:`=路径过滤、`lang:`=语言过滤、`-` 前缀否定 |
+| `read_file` | `path`(必填) `offset` `limit` | 读 **HEAD 版本**（非工作区），行号前缀 `n: text`，默认前 400 行 |
+| `semantic_search` | `query`(必填) `language` `filepath` `limit`(默认 10，上限 20) | 仅当 embedding 模型可用时出现；RRF 融合 embedding + BM25 |
+
+### 响应预算（防止 agent 上下文被单次工具调用吃满）
+
+```
+MAX_GREP_FILES = 15          MAX_GREP_LINES_PER_FILE = 12
+MAX_RESPONSE_BYTES = 24_000  MAX_FILE_BYTES = 64_000
+MAX_SNIPPET_BYTES = 1_200    MAX_FILE_LINES = 2_000
+```
+
+截断时会在结果尾部追加可读提示（形如 “... truncated at 15 files / 24000 bytes: narrow <query>”），不是静默丢数据。
+
+### 装配位置
+
+`crates/tabby/src/serve.rs` · `run+0` 末尾把 `tabby_mcp_server::routes(config, code)` 推入 `routers`；`code` 为 `None`（embedding 未启用）时只少 `semantic_search` 一个工具，端点照挂。
 
 ---
 

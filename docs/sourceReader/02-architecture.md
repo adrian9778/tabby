@@ -31,7 +31,7 @@ Tabby 采用 **三层架构**，严格分离 IDE 端 Agent、API Server 和 Mode
 ### 编译时边界
 
 ```toml
-# 根 Cargo.toml 的 [workspace] members（共 18 个）
+# 根 Cargo.toml 的 [workspace] members（共 19 个）
 [workspace]
 members = [
     "crates/tabby",         # ← 开源核心 (Apache-2.0)
@@ -40,6 +40,7 @@ members = [
     "crates/tabby-index",
     "crates/tabby-download",
     "crates/tabby-git",
+    "crates/tabby-mcp-server",
     "crates/tabby-crawler",
 
     "crates/aim-downloader",
@@ -58,7 +59,7 @@ members = [
 ]
 ```
 
-实测 `crates/` 14 个 + `ee/` 4 个 = 18 个 Rust crate。注意 `ee/` 目录下的另外两个子目录**不是 cargo crate**：`ee/tabby-ui` 是 React + Vite 前端 SPA，`ee/tabby-email` 没有 `Cargo.toml`（只有 `README.md` `components/` `emails/` `package.json`，是邮件模板工程），Rust 侧的 SMTP 发送在 `ee/tabby-webserver/src/service/email/`。
+实测 `crates/` 15 个 + `ee/` 4 个 = 19 个 Rust crate。注意 `ee/` 目录下的另外两个子目录**不是 cargo crate**：`ee/tabby-ui` 是 React + Vite 前端 SPA，`ee/tabby-email` 没有 `Cargo.toml`（只有 `README.md` `components/` `emails/` `package.json`，是邮件模板工程），Rust 侧的 SMTP 发送在 `ee/tabby-webserver/src/service/email/`。
 
 | 特性 | `crates/tabby/` | `ee/` |
 |------|:---------------:|:-----:|
@@ -98,11 +99,16 @@ members = [
    ┌───────────────────┐  ┌───────────────────┐
    │ tabby-index       │  │ tabby-git         │ ← Index/Search（被 ee/tabby-webserver 调用）
    │ (Tantivy + tree-  │  │ (git2 + nucleo)   │
-   │  sitter)          │  └───────────────────┘
-   └───────────────────┘
+   │  sitter)          │  └─────────┬─────────┘
+   └───────────────────┘            │ 被依赖
+                                    ▼
+                         ┌───────────────────┐
+                         │ tabby-mcp-server  │ ← MCP 代码搜索端点（被 crates/tabby 直接依赖）
+                         │ (rust-mcp-axum)   │
+                         └───────────────────┘
 ```
 
-上面这张图的连线已按 `crates/tabby/Cargo.toml` 逐条复核：`crates/tabby` 直接依赖 `tabby-common`、`tabby-inference`、`http-api-bindings`、`llama-cpp-server`、`tabby-download`（以及 `tantivy`），**并不依赖** `tabby-index` / `tabby-git` / `tabby-crawler`。开源服务端只是**读**索引：`crates/tabby/src/services/tantivy.rs` · `IndexReaderProvider::load` `+0` 用 `Index::open_in_dir(path::index_dir())` 打开已经建好的 Tantivy 索引；写入侧 `tabby-index` + `tabby-git` + `tabby-crawler` 由 EE 的后台任务调用（`ee/tabby-webserver/Cargo.toml`）。
+上面这张图的连线已按 `crates/tabby/Cargo.toml` 逐条复核：`crates/tabby` 直接依赖 `tabby-common`、`tabby-inference`、`http-api-bindings`、`llama-cpp-server`、`tabby-mcp-server`、`tabby-download`（以及 `tantivy`），**并不直接依赖** `tabby-index` / `tabby-git` / `tabby-crawler`——注意 `tabby-git` 是经 `tabby-mcp-server` 传递引入的（`crates/tabby-mcp-server/Cargo.toml` 依赖 `tabby-git`），用于 `read_file` 读 HEAD 版本与 `grep`/`search_files` 的本地执行。开源服务端只是**读**索引：`crates/tabby/src/services/tantivy.rs` · `IndexReaderProvider::load` `+0` 用 `Index::open_in_dir(path::index_dir())` 打开已经建好的 Tantivy 索引；写入侧 `tabby-index` + `tabby-git` + `tabby-crawler` 由 EE 的后台任务调用（`ee/tabby-webserver/Cargo.toml`）。
 
 ### EE Layer 依赖图（feature = ee）
 

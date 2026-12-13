@@ -1,6 +1,6 @@
 # 专题：`serve` 启动过程（从命令行参数到 HTTP 服务监听）
 
-> **代码基准**：`adrian@fa25b1cf252330ac5fc18b338886e388c858f514`；工作区干净（`git status --short` 为空）；核实日期：2026-12-08。
+> **代码基准**：`adrian@3424897`（2026-12-13 复核；相对 `fa25b1cf` 的差异是 MCP 挂载多了 `TABBY_MCP_TOKEN` 门禁，见 §2.3 与 [MCP 代码搜索服务](topic-mcp-server.md)）。
 > **范围**：覆盖 `tabby serve` 从进程启动、配置加载、日志/OTel 初始化、模型权重下载与 llama.cpp 子进程拉起、embedding/代码检索/补全/对话各服务装配、路由挂载、到 HTTP 服务开始监听的**完整顺序**，以及其中每一步的前置条件、分支、失败表现与重试/退出策略。**不覆盖**：`tabby download` 子命令（见 `topic-model-download`）、请求到达后的推理路径（补全/对话/事件日志如何被处理）、索引与代码检索的增量更新、Web UI 与 `/mcp/*` 各端点内部逻辑。
 > **术语约定**：EE = 企业版（`cargo build --features ee`，对应 `tabby_webserver` crate）；Local 模型 = `ModelConfig::Local`（本地 GGUF）；Http 模型 = `ModelConfig::Http`（外接 OpenAI 兼容 API）；llama-server = llama.cpp 提供的推理子进程；`prod` feature = 生产构建特性（`cfg!(feature = "prod")`），影响日志级别与启动 spinner；TABBY_ROOT = 数据根目录（默认 `~/.tabby`，可用 `TABBY_ROOT` 环境变量覆盖）。
 
@@ -39,7 +39,7 @@
 | `tabby` 主进程 | 编排者 | 做配置、下载、装配、监听；失败即退出 |
 | `llama-server` 子进程 | 推理引擎 | 被 Supervisor 拉起，监听本地 `127.0.0.1:<随机端口>`，提供 `/completion` `/health` 等 |
 | 模型权重文件 | 输入 | GGUF 文件（含分片），在 `<TABBY_ROOT>/models/<registry>/<name>/ggml/` |
-| `config.toml` | 输入 | 位于 `TABBY_ROOT/config.toml`；不存在则用默认配置 |
+| `config.toml` | 输入 | 位于 `$TABBY_ROOT/config.toml`；不存在则用默认配置 |
 | IDE/编辑器扩展、MCP 客户端、curl | 调用方 | 服务起来后打 `/v1/...` 与 `/mcp/*` |
 
 **真实入口**（唯一）：命令行 `tabby serve [OPTIONS]`。子命令解析在 `crates/tabby/src/main.rs:27-33`，`ServeArgs` 在 `crates/tabby/src/serve.rs:83-115`。
@@ -124,7 +124,7 @@
 | 环节 | 输入 | 处理 | 输出 | 接收方 |
 |---|---|---|---|---|
 | ② 日志/OTel | `--otlp-endpoint`(隐藏)、`RUST_LOG` | 建 tracer provider（若有端点）；fmt 层总开；默认级别 prod=info / 非prod=debug | 结构化/文本日志 | 终端 / OTLP 采集器 |
-| ③ 配置 | `TABBY_ROOT/config.toml` | `serdeconv::from_toml_file` + 目录/模型校验 | `Config` 结构 | 后续所有装配 |
+| ③ 配置 | `$TABBY_ROOT/config.toml` | `serdeconv::from_toml_file` + 目录/模型校验 | `Config` 结构 | 后续所有装配 |
 | ④ 目录 | `TABBY_ROOT` | 建目录、设 `0700` | 目录就绪 | 模型/索引/事件/EE DB 的落盘点 |
 | ⑥ 下载 | 模型 id、`ModelKind` | 本地有→跳过；无→注册表取 URL→分片下载+SHA256 | GGUF 文件在 `models/` | llama-server 加载 |
 | ⑦/⑨ 推理引擎 | Local 模型配置 | Supervisor 找端口、起子进程、轮询 `/health` | 子进程就绪(端口) | `http_api_bindings` 封装的客户端 |
@@ -221,7 +221,7 @@ curl -s http://127.0.0.1:9080/metrics       # → Prometheus 指标
 **配置来源**（按优先级从高到低）：
 
 1. CLI 参数：`--model`/`--chat-model`/`--host`/`--port`/`--device`/`--chat-device`/`--parallelism`/`--no-webserver`。
-2. `config.toml`（`TABBY_ROOT/config.toml`）：`repositories`/`server`/`model`/`completion`/`embedding`/`answer`/`additional_languages`。
+2. `config.toml`（`$TABBY_ROOT/config.toml`）：`repositories`/`server`/`model`/`completion`/`embedding`/`answer`/`additional_languages`。
 3. 默认值（`Default` impl）：`completion_timeout=30`、`parallelism=4`、`num_gpu_layers=9999`、`context_size=4096`、embedding 默认 `Nomic-Embed-Text`。
 
 **环境变量**（启动路径读到的）：
@@ -323,12 +323,12 @@ run_app(api, Some(ui), args.host, args.port).await                      // 232
 | `/v1/chat/completions` | POST | `routes::chat_completions` | 501 |
 | `/v1beta/chat/completions` | POST | `routes::chat_completions` | 501 |
 | `/v1beta/server_setting` | GET | EE 且 `no_webserver` 时挂 / 非 EE 总挂 | — |
-| `/mcp/*` | 各种 | `tabby_mcp_server::routes(config, code)` | 仍挂（code=None 时部分端点无） |
+| `/mcp/*` | 各种 | `tabby_mcp_server::routes(config, code)` | 仅当 `TABBY_MCP_TOKEN` 已设置且 `repositories` 非空；code=None 时少 `semantic_search` |
 | `/metrics` | GET | Prometheus | — |
 
-挂载前的两个 `warn`（`serve.rs:355-360`）：`code.is_none()` → "Embedding service is disabled: MCP `semantic_search` is not available"；`config.repositories.is_empty()` → "No repositories configured: MCP code search endpoints are not mounted"。
+挂载前的两个 `warn`（`crates/tabby/src/serve.rs:355-360`）：`code.is_none()` → "Embedding service is disabled: MCP `semantic_search` is not available"；`config.repositories.is_empty()` → "No repositories configured: MCP code search endpoints are not mounted"。注意这两条只是提示：**端点是否真的挂上还取决于 `TABBY_MCP_TOKEN`**——`routes+0` 里 `env::var("TABBY_MCP_TOKEN")` 失败会再打一条 `TABBY_MCP_TOKEN is unset: MCP code search endpoints are disabled` 并返回空 `Router`。因此「repositories 非空但没设 token」时仍然访问不到 `/mcp/*`（404），详见 [MCP 代码搜索服务](topic-mcp-server.md)。
 
-**`run_app`**（`routes/mod.rs:14-53`）：`PrometheusMetricLayer::pair` → `api.layer(CorsLayer::permissive()).layer(prometheus).route("/metrics", ...)` → 合并 `ui` → 打印 banner（`📄 Version {env!("CARGO_PKG_VERSION")}`、`🚀 Listening at http://{address}`）→ `TcpListener::bind(address).await.unwrap()` → `axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap_or_else(|err| fatal!("Error happens during serving: {err}"))`。
+**`run_app`**（`crates/tabby/src/routes/mod.rs:14-53`）：`PrometheusMetricLayer::pair` → `api.layer(CorsLayer::permissive()).layer(prometheus).route("/metrics", ...)` → 合并 `ui` → 打印 banner（`📄 Version {env!("CARGO_PKG_VERSION")}`、`🚀 Listening at http://{address}`）→ `TcpListener::bind(address).await.unwrap()` → `axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap_or_else(|err| fatal!("Error happens during serving: {err}"))`。
 
 **`start_heartbeat`**（`serve.rs:370-385`）：新建 `HealthState`，`tokio::spawn` 循环 `usage::capture("ServeHealth", &state)` + `sleep(3000s)`（约 50 分钟一次）。
 

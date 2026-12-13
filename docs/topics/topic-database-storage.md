@@ -1,6 +1,6 @@
 # 专题：数据库相关的操作（这个项目里所有数据入库 / 落盘的情况）
 
-> **代码基准**：`adrian@c015098b326a74d7f64ae4182229ce0e3952adef`（工作区干净，无未提交改动）；核实日期：2026-12-11。所有路径相对仓库根目录。
+> **代码基准**：`adrian@3424897`（2026-12-13 复核；相对 `c015098b` 无存储层改动，本轮仅把若干歧义短路径展开为全路径）。所有路径相对仓库根目录。
 > **范围**：Tabby 全部**数据持久化面**——① EE SQLite 数据库（连接、迁移、备份、**27 个 DAO / 167 个 pub 函数 / 24 张业务表**、事务、缓存、**自动清理/保留**）；② 用户行为事件入库（OSS 文件 JSONL + EE SQLite 双写）；③ 代码/文档索引存储（tantivy，含 ingested 的 DB↔索引分工）；④ 进程内缓存；⑤ 其余落盘文件（配置、匿名 ID、仓库快照、模型清单）。**不覆盖**：模型文件本身的下载校验（见 `topic-model-download.md`）、日志记录通道（见 `topic-logging.md`）、tantivy 检索打分算法。
 >
 > **关于 Redis 的重点结论**：**这个项目没有 Redis，也没有任何 Redis 客户端依赖。** 全仓库（`*.rs` + 所有 `Cargo.toml`，关键词 `redis|memcached|fred|sled|rocksdb`，排除 node_modules）唯一命中是 `ee/tabby-webserver/src/service/preset_web_documents_data.rs:30` 里的一条**网页爬虫种子配置** `"name":"Redis","crawlerStart":"https://redis.io/docs/"`——它只是让爬虫去抓 redis.io 的文档，跟 Redis 数据库毫无关系。Tabby 的"缓存/KV"角色全部由**进程内 `cached` crate** 和 **SQLite** 承担，详见 §5、§6。
@@ -128,7 +128,7 @@ x-tabby-user: 42
    - `db.add_to_user_completion(ts, "abc123", 0, 1, 0)` → `user_completions` 表该补全行的 `selects` 列 +1；
    - `db.create_user_event(42, "select", ts, event_json)` → `user_events` 表插入一条原始事件记录。
 
-**成功输出**：`user_completions` 里 `completion_id=abc123` 的行 `selects` 加 1；`user_events` 多一行 `kind='select'`；`events/2026-12-11.json` 末尾多一行 JSON。
+**成功输出**：`user_completions` 里 `completion_id=abc123` 的行 `selects` 加 1；`user_events` 多一行 `kind='select'`；`$TABBY_ROOT/events/2026-12-11.json` 末尾多一行 JSON。
 
 **失败表现对照**：
 - 若 `x-tabby-user` 缺失 → 第 4 步只执行 `add_to_user_completion`（统计加 1），`create_user_event` 被跳过 → **`user_events` 表查不到这条，但补全统计已计入**。
@@ -146,7 +146,7 @@ x-tabby-user: 42
 | ② 事件 | OSS：`crates/tabby/src/services/event.rs`；EE：`ee/tabby-webserver/src/service/event_logger.rs`；契约：`crates/tabby-common/src/api/event.rs` | 见左 | OSS 文件路在 `tabby` 主程序；EE 库路在 `tabby-webserver` |
 | ③ 索引 | `crates/tabby-index`、`crates/tabby-index-cli` | `src/indexer.rs`、`src/code/index.rs`、`src/structured_doc/*` | 主程序 + EE 后台任务 |
 | ④ 缓存 | `ee/tabby-db`、`tabby-webserver` 各 service | `cache.rs`、`rate_limit.rs`、`oauth/oidc.rs` 等 | 各自进程内 |
-| ⑤ 落盘文件 | `crates/tabby-common` | `src/path.rs`、`src/config.rs`、`src/usage.rs`、`src/registry.rs` | 主程序 |
+| ⑤ 落盘文件 | `crates/tabby-common` | `crates/tabby-common/src/path.rs`、`crates/tabby-common/src/config.rs`、`crates/tabby-common/src/usage.rs`、`crates/tabby-common/src/registry.rs` | 主程序 |
 
 ### 2.2 技术前置条件
 
@@ -204,7 +204,7 @@ x-tabby-user: 42
 - `active_user_count` / `active_admin_count`：自定义 `Cache<T>`（`cache.rs:6`，内部 `RwLock<Option<T>>`），仅 `users.rs` 的 `count_active_users`(:260)/`count_active_admin_users`(:272) 使用；失效点：`create_user_impl` 后(:101/:103)、`update_user_active`(:211-212)、`update_user_role`(:230)。
 - `daily_stats_in_past_year`：`Arc<Mutex<TimedSizedCache<Option<i64>, Vec<…>>>>`，`with_size_and_lifespan(20, 3600)`（容量 20 项、TTL 1 小时），经 `cached::CachedAsync` 的 `try_get_or_set_with`（`user_completions.rs:88`）。**无主动失效**，改了历史补全数据最长 1 小时才反映。
 
-**(e) DbConn 的消费路径**：唯一生产构造在 `webserver.rs:38`；`ServerContext.db_conn`（`service/mod.rs:81`）clone 分发给 auth/notification/job/web_documents/thread/ingestion/user_event/user_group/access_policy 等各 service（`mod.rs:128-155`）。GraphQL 层 `ee/tabby-schema` **基本不直连 DAO**，只经 service trait；例外是 `schema/policy.rs:8 AccessPolicy{db:DbConn}` 的 `check_read_source` 委托 `db.allow_read_source`（`policy.rs:126`）。
+**(e) DbConn 的消费路径**：唯一生产构造在 `webserver.rs:38`；`ServerContext.db_conn`（`service/mod.rs:81`）clone 分发给 auth/notification/job/web_documents/thread/ingestion/user_event/user_group/access_policy 等各 service（`mod.rs:128-155`）。GraphQL 层 `ee/tabby-schema` **基本不直连 DAO**，只经 service trait；例外是 `ee/tabby-schema/src/schema/access_policy.rs` 的 `AccessPolicy{db:DbConn}`，其 `check_read_source` 委托 `db.allow_read_source`（`ee/tabby-schema/src/policy.rs:126`）。
 
 ### 2.6 索引存储（tantivy，非 SQL 表）
 
@@ -221,7 +221,7 @@ flowchart LR
         GQL["GraphQL /graphql<br/>ee/tabby-schema"]
     end
     subgraph LOGGER["事件双写 ComposedLogger<br/>api/event.rs:145"]
-        L1["EventService.write<br/>tabby/services/event.rs:105"]
+        L1["EventService.write<br/>crates/tabby/src/services/event.rs:105"]
         L2["DbEventLogger.write<br/>service/event_logger.rs:21"]
     end
     subgraph FILES["文件落盘"]
@@ -345,7 +345,7 @@ flowchart LR
 | 文件 | 写法 | 锚点 | 风险 |
 |---|---|---|---|
 | `config.toml` | `serdeconv::to_toml_file` 直接覆盖写（testutils-only） | `config.rs:save:92` | 写一半崩溃 → 文件损坏 |
-| `models.json` / `tabby.json` | 直接 `to_json_file` 覆盖 | `registry.rs:save_model_info:165` / `:69` | 同上 |
+| `models.json` / `tabby.json` | 直接 `to_json_file` 覆盖 | `crates/tabby-common/src/registry.rs` · `save_model_info`（`+165`）/ `+69` | 同上 |
 
 仅有的 rename：`registry.rs:161`（legacy 模型文件迁移）、`tabby-download/src/lib.rs:186`（`.tmp`→正式名，**仅下载场景**）。锁均为**内存锁**（`path.rs` TABBY_ROOT Mutex、oidc/rate_limit Mutex），**无磁盘 `.lock` 文件**。
 
@@ -424,7 +424,7 @@ flowchart LR
 **改这块前必查**：
 - 改**连接池/WAL 参数** → 只动 `lib.rs:165-186`，注意测试库 `new_in_memory`/`new_blank` 是独立的单连接配置，别误改。
 - 改**迁移** → 必须新增 `migrations/NNNN_*.up.sql` + `.down.sql` 成对，且**不能修改已应用过的迁移文件**（checksum 会变导致启动失败）；改完用 `sqlx-migrate-validate` 校验。
-- 改**事件写入** → 先确认 OSS（`tabby/services/event.rs`）与 EE（`service/event_logger.rs`）两侧，`ComposedLogger` 是双写汇合点；改字段要同步 `crates/tabby-common/src/api/event.rs` 的 `Event`/`LogEntry`。
+- 改**事件写入** → 先确认 OSS（`crates/tabby/src/services/event.rs`）与 EE（`ee/tabby-webserver/src/service/event_logger.rs`）两侧，`ComposedLogger` 是双写汇合点；改字段要同步 `crates/tabby-common/src/api/event.rs` 的 `Event`/`LogEntry`。
 - 改**时间戳** → 记住 fork 的 sqlx 禁止直接 bind `DateTime<Utc>`，统一走 `as_sqlite_datetime()`。
 - 改**索引** → 同步 `crates/tabby-index` 的写入与 GC 两侧，别只改 add 不改 GC（会留垃圾段）。
 

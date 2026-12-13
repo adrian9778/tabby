@@ -1,6 +1,6 @@
 # 专题：日志相关（这个项目里记录日志的内容与机制）
 
-> **代码基准**：`adrian@fa25b1cf252330ac5fc18b338886e388c858f514`；工作区除未跟踪文件 `docs/topics/topic-serve-startup.md`（与本主题无关）外干净；核实日期：2026-12-08。
+> **代码基准**：`adrian@3424897`（2026-12-13 复核；相对 `fa25b1cf` 无日志通道相关改动，仅把短路径引用展开为全路径、补 `TABBY_MCP_TOKEN` 与 MCP 专题互链）。
 > **范围**：覆盖 Tabby 主进程与各子进程**产生的全部日志**——① Rust 结构化日志（`tracing`，含文件/行号、级别、`RUST_LOG` 控制、OTLP 导出）；② 事件日志（`/v1/events` 上报的补全/对话用户行为事件，走「OSS 文件 JSONL」或「EE SQLite」两条链路）；③ Prometheus `/metrics`；④ 匿名用量遥测（`usage`）；⑤ `llama-server` 子进程 stderr 的收集、诊断与重试；⑥ 模型下载的进度条与完整性日志；⑦ 启动/下载子命令的用户可见提示（banner、InfoMessage、spinner）。**不覆盖**：HTTP 请求的访问日志中间件（项目无独立的 access-log 中间件，见 §3.2）、LLM 推理服务自身（`http_api_bindings` 等）的内部日志细节、前端 IDE 扩展的日志、数据库表内容的业务含义。
 > **术语约定**：OSS = 开源构建（`cargo build`，无 `ee` feature）；EE = 企业版（`cargo build --features ee`，对应 `tabby_webserver` crate）；`prod` feature = 生产构建特性（`cfg!(feature = "prod")`，影响默认日志级别与启动 spinner）；TABBY_ROOT = 数据根目录（默认 `~/.tabby`，可用 `TABBY_ROOT` 覆盖）；事件日志 = 由客户端（IDE 扩展）主动 POST 到 `/v1/events` 的行为事件，与「服务端结构化日志」是两套东西。
 
@@ -348,7 +348,7 @@ impl EventLogger for EventService {
 //   tokio::spawn: loop { rx.recv → writer.write_line(content); None→break }
 //   + interval 5s → writer.flush()
 // event.rs:50  impl EventWriter
-// event.rs:68  write_line: fname = "%Y-%m-%d.json" (Utc::now)
+// crates/tabby-common/src/api/event.rs:68  write_line: fname = "%Y-%m-%d.json" (Utc::now)
 //   文件名变 → flush 旧 → OpenOptions::new().create(true).append(true).open(dir.join(fname))
 //   → BufWriter; write_all(format!("{content}\n"))
 // event.rs:96  flush: 刷 BufWriter
@@ -440,7 +440,7 @@ pub async fn log_event(
 
 #### 2.3.6 指标 `/metrics`
 
-`routes::metrics::metrics`（`metrics.rs:6`）：`state.render()`。装配（`routes/mod.rs:14` `run_app`）：`PrometheusMetricLayer::pair()` L15 → `api.layer(CorsLayer::permissive()).layer(prometheus_layer).route("/metrics", GET metrics)`。由 `axum::serve` 提供。
+`routes::metrics::metrics`（`metrics.rs:6`）：`state.render()`。装配（`crates/tabby/src/routes/mod.rs:14` `run_app`）：`PrometheusMetricLayer::pair()` L15 → `api.layer(CorsLayer::permissive()).layer(prometheus_layer).route("/metrics", GET metrics)`。由 `axum::serve` 提供。
 
 #### 2.3.7 匿名遥测
 
@@ -460,7 +460,7 @@ pub async fn log_event(
 
 #### 2.3.10 终端提示与 spinner
 
-`terminal.rs`：`HeaderFormat`（BoldWhite/BoldBlue/BoldYellow/BoldRed/Blue）ANSI 前缀；`InfoMessage::new(header, fmt, lines)`；`print()`→`eprintln("\n{}\n")`；`to_string` 拼 `"  {header}\n\n" + "  " + lines`。`serve.rs:428` `try_run_spinner`：prod→`Spinner Dots "Starting..."` stdout `stop_on(rx)`；非 prod→`debug!("Starting server, this might take a few minutes...")`。`run_app`（routes/mod.rs:14）打印 banner `📄 Version {env!("CARGO_PKG_VERSION")}` + `🚀 Listening at http://{address}`（`println!`）。
+`terminal.rs`：`HeaderFormat`（BoldWhite/BoldBlue/BoldYellow/BoldRed/Blue）ANSI 前缀；`InfoMessage::new(header, fmt, lines)`；`print()`→`eprintln("\n{}\n")`；`to_string` 拼 `"  {header}\n\n" + "  " + lines`。`serve.rs:428` `try_run_spinner`：prod→`Spinner Dots "Starting..."` stdout `stop_on(rx)`；非 prod→`debug!("Starting server, this might take a few minutes...")`。`run_app`（`crates/tabby/src/routes/mod.rs:14`）打印 banner `📄 Version {env!("CARGO_PKG_VERSION")}` + `🚀 Listening at http://{address}`（`println!`）。
 
 ### 2.4 字段、转换、状态、持久化与响应
 

@@ -1,7 +1,7 @@
 # 专题：一次对话从输入到输出的完整生命周期
 
 > 主题：用户在 IDE 或 Web UI 发送一条对话消息后，Tabby 如何从"接收请求"走到"流式输出答案"，中间经历了哪些服务、检索、鉴权和持久化。
-> 基准：当前工作区 HEAD（未提交改动）。所有文件路径均相对仓库根目录。
+> **代码基准**：`adrian@3424897`（2026-12-13 复核；相对上一版无对话链路改动，本轮仅把若干歧义短路径展开为全路径）。所有文件路径均相对仓库根目录。
 > 双视角：开源版（OpenAI 兼容 `/v1/chat/completions` 直通推理）与**企业版 Answer Engine**（`/graphql` RAG 编排）是两条不同的链路，本文先总结再分层，先讲生产实际效果，再讲开发调用图。
 
 ---
@@ -455,19 +455,19 @@ is a number. Please use the context and cite the context at the end of each
 sentence if applicable.
 
 Here is the list of files in the workspace available for reference:
-src/main.rs
-src/lib.rs
+crates/tabby-index-cli/src/main.rs
+crates/hash-ids/src/lib.rs
 ...
 
 Here are the set of contexts:
 
 [[citation:1]]
-```rust title="src/chat.rs"
+```rust title="crates/tabby-inference/src/chat.rs"
 pub async fn chat(...) { ... }
 ```
 
 [[citation:2]]
-```python title="examples/demo.py"
+```python title="examples/demo.py"（示例占位，仓库内无此文件）
 import tabby
 ...
 ```

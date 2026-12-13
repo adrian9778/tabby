@@ -17,6 +17,7 @@ https://your-domain.com       # 生产建议反代 + TLS
 | `/v1/*` | 稳定 API | completions / chat / events / health |
 | `/v1beta/*` | 前向兼容 / 实验中 | models、server_setting、chat 别名、ingestion |
 | `/graphql`、`/subscriptions` | EE | 见 §5.9 |
+| `/mcp/*` | MCP 协议层 | 需 `TABBY_MCP_TOKEN`，见 §5.9.1 |
 | `/metrics` | 观测 | 见 §5.8 |
 | `/swagger-ui`、`/api-docs/openapi.json` | 文档 | 见 §5.10 |
 
@@ -651,6 +652,72 @@ subscription {
 1. 只有一个参数 `input: CreateThreadRunInput!`（`ee/tabby-schema/src/schema/thread/inputs.rs` · `CreateThreadRunInput` `+0`），子字段是 `threadId` + `additionalUserMessage: CreateMessageInput!` + `options`。**没有** `threadId:` / `message:` 平铺参数（旧示例就是这么错的）。
 2. 返回类型 `ThreadRunItem` 是一个 **union，共 11 个成员**：`ThreadCreated`、`ThreadRelevantQuestions`、`ThreadUserMessageCreated`、`ThreadAssistantMessageCreated`、`ThreadAssistantMessageReadingCode`、`ThreadAssistantMessageAttachmentsCodeFileList`、`ThreadAssistantMessageAttachmentsCode`、`ThreadAssistantMessageReadingDoc`、`ThreadAssistantMessageAttachmentsDoc`、`ThreadAssistantMessageContentDelta`、`ThreadAssistantMessageCompleted`。因此**必须用 `... on` 内联片段选类型**，不能像旧示例那样直接写 `delta` / `done` 两个字段。
 3. 检索调参在 `ThreadRunOptionsInput` `+0`；要覆盖 BM25/embedding/RRF 阈值走 `debugOptions.codeSearchParamsOverride`（`CodeSearchParamsOverrideInput` `+0`，5 个 `Option` 字段：`minEmbeddingScore` `minBm25Score` `minRrfScore` `numToReturn` `numToScore`），**默认 null 表示用服务端配置**。
+
+---
+
+## 5.9.1 `/mcp/*` — MCP 代码搜索端点（协议层）
+
+### 与 `/v1/*` 的本质区别
+
+`/mcp/*` **不是 Tabby 自有的 REST 接口**，而是 MCP（Model Context Protocol）协议的 Streamable HTTP 传输端点，供支持 MCP 的 AI 编码客户端（Claude Code、Cursor、Cline 等）直接挂载。它的请求/响应体是 JSON-RPC 2.0，与 `/v1/completions` 那套 OpenAI 兼容结构完全不同。
+
+| 维度 | `/v1/*` | `/mcp/*` |
+|------|---------|----------|
+| 协议 | REST + SSE | JSON-RPC 2.0（MCP 规范，`protocolVersion` 报 `2025-11-25`） |
+| 认证 | 无（开源版不校验） | `Authorization: Bearer $TABBY_MCP_TOKEN`，缺失/不符返回 401 |
+| 路径 | 固定 `/v1/completions` 等 | 按仓库动态生成 `/mcp/{slug}`，多仓库时额外有 `/mcp/all` |
+| 启用条件 | 始终挂载 | 必须设 `TABBY_MCP_TOKEN`，否则整段不挂 |
+| 方法 | GET/POST | GET（SSE 流）、POST（JSON-RPC）、DELETE（结束 session） |
+
+### 端点列表
+
+| 路径 | 条件 | 说明 |
+|------|------|------|
+| `GET/POST/DELETE /mcp/{slug}` | 每个 repository 一个 | `slug` = `url_slug(repository.display_name())`，即 `name` 字段或 `git_url` 末段 |
+| `GET/POST/DELETE /mcp/all` | 仅当 repository 数 > 1 且无同名 slug 冲突 | 跨仓库扇出端点 |
+
+### 握手与调用示例
+
+```bash
+# 1) initialize
+curl -sN http://localhost:8080/mcp/my-repo \
+  -H "Authorization: Bearer $TABBY_MCP_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize",
+       "params":{"protocolVersion":"2025-11-25","capabilities":{},
+                 "clientInfo":{"name":"curl","version":"1"}}}'
+
+# 2) 拿到 session id 后声明 initialized
+curl -sN http://localhost:8080/mcp/my-repo \
+  -H "Authorization: Bearer $TABBY_MCP_TOKEN" \
+  -H "Mcp-Session-Id: <上一步响应头里的 Mcp-Session-Id>" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+
+# 3) 调工具
+curl -sN http://localhost:8080/mcp/my-repo \
+  -H "Authorization: Bearer $TABBY_MCP_TOKEN" \
+  -H "Mcp-Session-Id: <同上>" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call",
+       "params":{"name":"grep","arguments":{"query":"fn main"}}}'
+```
+
+> `enable_json_response = false`：`initialize` 的响应保持为**开放的 SSE 流**，而不是一次性 JSON。若改成 `true`，session transport 会在响应后提前结束，真实客户端紧接着发的 `notifications/initialized` 会被 422 拒绝（`crates/tabby-mcp-server/src/lib.rs` · `endpoint+0` 有该注释）。
+
+### 可用工具
+
+见 §3.8.1 与专题 [MCP 代码搜索服务](../topics/topic-mcp-server.md)。四个工具：`search_files`、`grep`、`read_file`、`semantic_search`（最后一个需 embedding 模型可用）。
+
+### 源码索引
+
+- 路由装配：`crates/tabby-mcp-server/src/lib.rs` · `routes+0`
+- 单端点：`crates/tabby-mcp-server/src/lib.rs` · `endpoint+0`
+- 鉴权中间件：`crates/tabby-mcp-server/src/lib.rs` · `require_token+0`
+- serve.rs 挂载点：`crates/tabby/src/serve.rs` · `run+0`（`routers.push(tabby_mcp_server::routes(config, code))`）
 
 ---
 

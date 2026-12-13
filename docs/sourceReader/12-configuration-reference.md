@@ -75,7 +75,16 @@ model_name = "nomic-embed-text"
 
 [[repositories]]
 git_url = "https://github.com/org/my-repo.git"
+name = "my-repo"                    # 可选：显示名，决定 MCP 端点 slug（不改变落盘目录）
 refs = ["main", "master"]           # Branches to index (default: all)
+
+# name 的语义（crates/tabby-common/src/config.rs）：
+#   - display_name+0：显式 name 优先，否则回落 resolve_dir_name(git_url)
+#   - 用途：MCP 端点 slug = /mcp/{url_slug(display_name())}，以及工具结果里
+#     的仓库名前缀 / read_file 的 repository 参数
+#   - 注意 dir+0 只认 git_url（走 resolve_dir），name 不改变落盘目录
+#   - 两个 repository 的 display_name 撞同一个 slug 时，后者被跳过并
+#     warn "Skipped duplicated MCP endpoint name"
 
 # ----------------------------------------------------------
 # [server] — Server settings
@@ -173,6 +182,7 @@ chunk_size = 40                       # 可选（usize）
 | `TABBY_DOWNLOAD_HOST` | `crates/tabby-download/src/lib.rs · download_host+0` | 默认 `huggingface.co`，用于换权重下载源 |
 | `TABBY_HUGGINGFACE_HOST_OVERRIDE` | 同上 | 直接覆盖 huggingface host |
 | `TABBY_INDEX_REPO_IN_SHARD` | `ee/tabby-webserver/src/service/background_job/mod.rs` | 非空即分片索引仓库 |
+| `TABBY_MCP_TOKEN` | `crates/tabby-mcp-server/src/lib.rs · routes+0` | MCP 代码搜索端点的 Bearer 令牌。**未设置时整段 `/mcp/*` 路由不挂载**（只打一条 warn），因为 Tabby 默认绑 `0.0.0.0`；客户端需带 `Authorization: Bearer <值>` |
 | `TABBY_CRAWL_ENABLE_HEADLESS` | `crates/tabby-crawler/src/lib.rs` | 存在即启用 headless 抓取 |
 | `TABBY_WEBSERVER_DEMO_MODE` | `ee/tabby-schema/src/env.rs · is_demo_mode+0` | 存在即 demo 模式 |
 | `TABBY_WEBSERVER_JWT_TOKEN_SECRET` | `ee/tabby-webserver/src/jwt.rs · jwt_token_secret+0` | 未设置**不会崩**：打印一条 "JWT secret is not set" 提示后随机生成一个进程内一次性 UUID（重启即失效）。但值必须是合法 UUID，否则 `warn!` + `std::process::exit(1)` |

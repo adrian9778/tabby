@@ -246,6 +246,27 @@ New commits detected (hourly SchedulerGitJob 先 pull，见 ee/tabby-webserver/s
     → 没有单独的「索引进度表」：进度以每次 refresh 重新对账的方式体现
 ```
 
+### source_id 是谁算出来的（索引侧与检索侧必须同源）
+
+`source_id` 不是数据库主键，而是从 `config.toml` 里 `[[repositories]]` 的**数组下标**经 hash-ids 混淆而来：
+
+```rust
+// crates/tabby-common/src/config.rs · config_index_to_id+0
+let id = HASHER.encode(&[index as u64]);
+format!("config:{id}")            // 例：config:XXXXXX
+
+// 反向：config_id_to_index+0 先 strip_prefix("config:") 再 decode().first()
+```
+
+两个使用点必须取同一个值，否则索引写进去、检索查不到：
+
+| 使用方 | 调用点 | 作用 |
+|--------|--------|------|
+| 索引写入 | `ee/tabby-webserver/src/service/background_job/git.rs` · `SchedulerGitJob`（`CodeRepository::new(x.git_url(), &config_index_to_id(index), x.git_refs())`） | 每小时按 ref 建索引，doc 的 `source_id` 用这个值 |
+| 检索 | `crates/tabby-mcp-server/src/lib.rs` · `routes+0`（`Repo { source_id: config_index_to_id(index), .. }`） | `semantic_search` 用它过滤到单仓库 |
+
+⚠️ **调整 `[[repositories]]` 的顺序会改变所有 `source_id`**，等于换了一套索引命名空间：旧索引里的 doc 因 `source_id` 不匹配而查不到，需等下一轮 hourly job 重建。往数组**中间**插入仓库比**追加**到末尾影响更大（后面所有仓库的 id 全部位移）。这条对 MCP `semantic_search` 尤其致命——它按 `source_id` 精确过滤，匹配不上就是静默返回空列表。
+
 ### Web Page Crawling Flow
 
 ```
