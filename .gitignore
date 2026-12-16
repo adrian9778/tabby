@@ -17,3 +17,7 @@ cargo-flamegraph.stacks
 # multi-arch release build runbook (docs/runbook/build-binaries.sh) outputs
 /dist/
 /.runbook-cache/
+
+.codegraph/
+
+.progress/

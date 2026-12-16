@@ -1,5 +1,5 @@
 <component name="ProjectRunConfigurationManager">
-  <configuration default="false" name="Run Serve" type="CargoCommandRunConfiguration" factoryName="Cargo Command">
+  <configuration default="false" name="Serve" type="CargoCommandRunConfiguration" factoryName="Cargo Command">
     <option name="buildProfileId" value="dev" />
     <option name="command" value="run --package tabby --bin tabby -- serve --device metal --model Qwen2.5-Coder-1.5B --chat-model Qwen2.5-Coder-1.5B-Instruct --port 9080" />
     <option name="workingDirectory" value="file://$PROJECT_DIR$" />
