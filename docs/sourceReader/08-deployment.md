@@ -1,497 +1,292 @@
 # 第八章：部署指南
 
-## 8.1 Deploy with Docker
+> 代码基准：`adrian@7d7bf73`（2026-12-16，工作区含未提交改动）。范围：Docker、源码构建、GPU/CPU 选型、反向代理、云部署、生产加固、数据库备份恢复。不覆盖：EE 功能细节（第 4 章）、配置项全表（第 12 章）、系统管理（第 9 章）。
 
-### CPU-only Image
+## 0. 结论速览
 
-官方文档实测做法：同一个镜像换 entrypoint 到 CPU 二进制（见 `website/docs/quick-start/installation/docker.mdx`；没有单独的 CPU 镜像 tag）：
+### 0.1 一句话说清
+
+Tabby 的部署形态是**单个 Rust 二进制 `tabby`**，通过 `serve` 子命令同时提供补全/chat 的 HTTP API 与（EE 构建下）Web 管理界面；Docker 镜像是唯一官方发布形态，默认即 CUDA 构建，CPU 用同一镜像换 entrypoint。
+
+### 0.2 关键结论表
+
+| # | 结论 | 说明 |
+|---|------|------|
+| 1 | CLI 只有两个子命令：`serve`、`download` | `crates/tabby/src/main.rs` · `enum Commands` `+0`（无 `scheduler` 等） |
+| 2 | `serve` 真实参数 | `crates/tabby/src/serve.rs` · `struct ServeArgs` `+0`：`--model`、`--chat-model`、`--host`(默认 `0.0.0.0`)、`--port`(默认 `8080`)、`--device`(默认 `cpu`)、`--chat-device`、`--parallelism`(默认 `1`)、`--no-webserver`(仅 ee) |
+| 3 | `download` 只有两个参数 | `--model`（必填）+ `--prefer-local-file`（默认 false），见 `crates/tabby/src/download.rs` · `struct DownloadArgs` `+0` |
+| 4 | `--device` 枚举有 5 值 | `cpu/cuda/rocm/metal/vulkan`；但 `metal` 在 serve 路径从未匹配，且 `llama-cpp-server` 无 metal feature —— 死值 |
+| 5 | Docker 官方镜像默认即 CUDA | `.github/workflows/docker.yml` matrix device-type = `[cuda]`；没有 `:cuda`/`:rocm` tag；CPU 用 `--entrypoint /opt/tabby/bin/tabby-cpu` |
+| 6 | 无 Redis | 全仓唯一命中是爬虫种子 URL `https://redis.io/docs/`（`preset_web_documents_data.rs`） |
+| 7 | `crates/tabby/Cargo.toml` 只有 `cuda`/`rocm`/`vulkan` | 无 `metal` feature；`prod` = `ee` + `tabby-webserver/prod` |
+| 8 | 数据布局由 `TABBY_ROOT` 决定 | `crates/tabby-common/src/path.rs` · `tabby_root` `+0`；EE 数据库在 `<TABBY_ROOT>/ee/db.sqlite` |
+| 9 | 数据库是 SQLite（WAL） | `ee/tabby-db/src/lib.rs` `.journal_mode(Wal)`；26 张业务表 |
+| 10 | access token 30 分钟 / refresh token 7 天 | `ee/tabby-webserver/src/jwt.rs`（30 分钟）、`ee/tabby-db/src/refresh_tokens.rs` · `impl DbConn` · `create_refresh_token` `+0`（`+7 days`） |
+| 11 | 备份推荐 `.backup` | `sqlite3 "$DB" ".backup ..."`；先 checkpoint 再复制不保证一致快照（WAL 下） |
+| 12 | 云部署官方路径是容器 | SkyPilot/HF Space/BentoML/Modal 全部基于 Docker 镜像；PyPI 无 `tabby` 包 |
+
+**适用范围**：生产部署（自托管 `tabby serve`/Docker 镜像）与备份恢复。**不做什么**：模型下载细节（第 6 章 / topic-model-download）、EE 的 OAuth/LDAP/许可证（第 4 章）、指标与告警（第 9 章）。
+
+---
+
+## 1. 生产视角：实际怎么用、会得到什么
+
+### 1.1 真实入口
+
+**Docker（推荐，官方唯一发布形态）**：
 
 ```bash
-docker run -d \
-  --name tabby \
-  --entrypoint /opt/tabby/bin/tabby-cpu \
-  -p 8080:8080 \
-  -v $HOME/.tabby:/data \
-  tabbyml/tabby \
+# CUDA（默认 ENTRYPOINT）
+docker run -d --name tabby --gpus all -p 8080:8080 \
+  -v $HOME/.tabby:/data tabbyml/tabby \
+  serve --model Qwen2.5-Coder-7B --device cuda
+
+# CPU（同一镜像，换 entrypoint 到 CPU 二进制）
+docker run -d --name tabby --entrypoint /opt/tabby/bin/tabby-cpu \
+  -p 8080:8080 -v $HOME/.tabby:/data tabbyml/tabby \
   serve --model StarCoder-1B --chat-model Qwen2-1.5B-Instruct
 
-# Verify
+# 验证
 curl http://localhost:8080/v1/health | jq '.state'   # → "ready"
 ```
 
-### CUDA Image (NVIDIA GPU)
-
-docker.yml 只发布 CUDA 构建，默认 ENTRYPOINT 即 CUDA 版 tabby（`:cuda` 这个 tag 不存在）：
+**源码构建**：
 
 ```bash
-docker run -d \
-  --name tabby \
-  --gpus all \
-  -p 8080:8080 \
-  -v $HOME/.tabby:/data \
-  tabbyml/tabby \
-  serve --model Qwen2.5-Coder-7B --device cuda
-
-# Verify GPU detection
-curl http://localhost:8080/v1/health | jq '.arch'   # → "cuda"
-```
-
-### ROCm Image (AMD GPU)
-
-仓库只有 `docker/Dockerfile.rocm`，没有发布 `:rocm` tag——以下为基于它自建镜像后的运行示例（示例镜像名）：
-
-```bash
-docker build -f docker/Dockerfile.rocm -t tabby-rocm-local .   # 自建
-
-docker run -d \
-  --name tabby \
-  --device /dev/kfd --device /dev/dri \
-  --group-add video \
-  -p 8080:8080 \
-  -v $HOME/.tabby:/data \
-  tabby-rocm-local \
-  serve --model Qwen2.5-Coder-7B --device rocm
-```
-
-### Docker Image Tags
-
-实测 `.github/workflows/docker.yml`：只用 `docker/Dockerfile.cuda` 构建（matrix device-type = [cuda]），推送 Docker Hub `tabbyml/tabby` 与 `ghcr.io/tabbyml/tabby`，tag 由 metadata-action 生成——schedule 触发 `nightly` 与 `YYYYMMDD`，`v*` tag 触发 semver 版本号（并含 `latest`）；release 时另发 `-cuda11` 后缀（CUDA 11.7.1 兼容）。没有 `:cuda` / `:rocm` 这类 tag；`tabbyml/tabby:cuda`、`tabbyml/tabby:rocm` 是旧文档臆造：
-
-| 变体 | 实际做法 |
-|------|---------|
-| CUDA（默认） | 镜像默认 ENTRYPOINT 即 `/opt/tabby/bin/tabby`（CUDA 构建） |
-| CPU | 同一镜像，`--entrypoint /opt/tabby/bin/tabby-cpu`（见 `website/docs/quick-start/installation/docker.mdx`） |
-| ROCm | 仓库提供 `docker/Dockerfile.rocm`，未接入 docker.yml 自动发布，需自建 |
-
-官方指南统一用 `registry.tabbyml.com/tabbyml/tabby`（`website/docs/quick-start/installation/docker.mdx`、`docker-compose.mdx`）。
-
-### docker-compose.yml (Production)
-
-> 下面是一份**示例编排**（仓库中没有一个叫 `docker-compose.yml` 的根文件）。仓库内的真实参考栈是 `experimental/deploy/docker-compose.yaml`（tabby + scheduler + klaus + Caddy，配套 `experimental/deploy/Caddyfile`）与官方文档 `website/docs/quick-start/installation/docker-compose.mdx`。
-
-```yaml
-version: "3.8"
-
-services:
-  tabby:
-    image: tabbyml/tabby           # 默认即 CUDA 构建；CPU 见 8.1 换 entrypoint（没有单独的 CPU 镜像 tag）
-    container_name: tabby
-    command: >
-      serve --model Qwen2.5-Coder-7B
-      --device cuda
-      --chat-model Qwen2.5-Coder-1.5B-Instruct
-    volumes:
-      - tabby-data:/data           # Persistent data (DB, models, repos)
-      - ./config.toml:/root/.tabby/config.toml:ro  # Read-only config
-    ports:
-      - "127.0.0.1:8080:8080"     # Bind to localhost for security
-    environment:
-      - TABBY_ROOT=/data
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8080/v1/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-
-volumes:
-  tabby-data:
-    driver: local
-```
-
-```bash
-# Start
-docker compose up -d
-
-# Check logs
-docker compose logs -f tabby
-
-# Stop
-docker compose down
-```
-
-### Volume Mounts
-
-| Mount Path | 用途 | 是否需要持久化 |
-|-----------|------|-------------|
-| `/data` (mapped to `$HOME/.tabby`) | Models, SQLite DB, Git repos | **必须** |
-| `config.toml` | Server configuration | 推荐只读挂载 |
-
----
-
-## 8.2 Deploy from Source
-
-### Prerequisites
-
-```bash
-# Rust toolchain（CI 固定 1.82.0，见 .github/workflows/test-rust.yml 与 docker.yml 的 RUST_TOOLCHAIN）
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-
-# CMake（crates/llama-cpp-server/build.rs 用 cmake 编译内置 llama.cpp；实测无需 protobuf-compiler）
-apt install cmake
-
-# Node.js + pnpm（for ee/tabby-ui frontend；CI 实测用 Node 18 + pnpm 9，见 .github/workflows/test-pnpm.yml）
-curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
-apt install nodejs
-npm install -g pnpm
-```
-
-### Build Commands
-
-```bash
-git clone --recurse-submodules https://github.com/TabbyML/tabby
-cd tabby
-
-# Option A: Open-source core only (no EE)
-cargo build --release
-
-# Option B: With Enterprise Edition features
-cargo build --release --features ee
-
-# GPU-specific builds
-cargo build --release --features cuda    # NVIDIA CUDA
-cargo build --release --features rocm    # AMD ROCm
-cargo build --release --features vulkan  # Vulkan (cross-platform)
-```
-
-### Run from Source
-
-```bash
-# Download model weights first
+cargo build --release --features cuda,prod   # 或 rocm / 默认(ee)
 ./target/release/tabby download --model Qwen2.5-Coder-7B
-
-# Start server
 ./target/release/tabby serve --model Qwen2.5-Coder-7B --device cuda
 ```
 
----
+### 1.2 前置条件
 
-## 8.3 GPU Setup — NVIDIA CUDA
+| 条件 | 值 | 依据 |
+|------|-----|------|
+| Rust toolchain | CI 固定 1.82.0 | `.github/workflows/docker.yml` · `RUST_TOOLCHAIN` |
+| CUDA 容器运行时 | nvidia-container-toolkit + `--gpus all` | 官方 docker.mdx / Dockerfile.cuda |
+| 持久化目录 | `/data`（映射到宿主 `$HOME/.tabby`） | Dockerfile `ENV TABBY_ROOT=/data` |
+| 模型 | 先 `download --model`（或 `serve` 时自动拉取） | `crates/tabby/src/download.rs` |
+| Node.js | 仅源码构建需（ee/tabby-ui 前端）；运行时不需要 | `.github/workflows/test-pnpm.yml` |
+| 端口 | `--port` 默认 8080 | `struct ServeArgs` `+0` |
 
-### Host Requirements
+### 1.3 用户看到什么
 
-| 组件 | 最低版本 | 说明 |
-|------|---------|------|
-| NVIDIA Driver | 525+ | `nvidia-smi` shows CUDA 12.x |
-| Docker | 20.10+ | With nvidia-container-toolkit |
-| nvidia-container-toolkit | Latest | GPU passthrough for containers |
+- **启动**：`serve` 会打印模型加载进度（`try_run_spinner`，仅 `prod` feature）与监听地址。
+- **就绪**：`GET /v1/health` 返回 `{"state":"ready"}`；GPU 场景下 `jq '.arch'` → `"cuda"`。
+- **管理**：EE 构建下同端口提供 Web 管理界面（`/`）；`--no-webserver` 关闭。
+- **错误**：模型未就绪时补全接口返回错误；`--model` 缺省会启动失败（`download --model` 必填）。
 
-### Installation
+### 1.4 常见操作路径
 
-```bash
-# Install NVIDIA container toolkit (Ubuntu)
-distribution=$(. /etc/os-release;echo $ID$VERSION_ID)
-curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | sudo gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
-curl -sL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list
-sudo apt-get update
-sudo apt-get install -y nvidia-container-toolkit
+| 操作 | 命令/配置 |
+|------|----------|
+| 指定模型 | `serve --model <id> --chat-model <id>` |
+| 指定设备 | `serve --device cuda|rocm|cpu|vulkan`（`metal` 是死值） |
+| 改监听 | `serve --host <0.0.0.0> --port <8080>` |
+| 模型缓存重定向 | `TABBY_MODEL_CACHE_ROOT=/data/models`（`crates/tabby-common/src/path.rs` · `models_dir` `+0`） |
+| 关闭匿名用量上报 | `TABBY_DISABLE_USAGE_COLLECTION=1`（`crates/tabby-common/src/usage.rs`，仅存在性判断） |
+| 下载模型走镜像 | `TABBY_DOWNLOAD_HOST` / `TABBY_HUGGINGFACE_HOST_OVERRIDE`（`crates/tabby-download/src/lib.rs` · `get_download_host` `+0`） |
+| 嵌入模型开关 | `TABBY_EMBEDDING_ENABLED=yes`（必须是 `yes`，不是 `1`） |
 
-# Configure Docker daemon
-sudo nvidia-ctk runtime configure --runtime=docker
-sudo systemctl restart docker
+### 1.5 生产流程图
 
-# Verify
-docker run --rm --gpus all nvidia/cuda:12.2-base nvidia-smi
-```
-
-### Container GPU Passthrough
-
-```bash
-# In docker run command (already covered above)
---gpus all                          # Grant all GPUs
-# Or specific GPU:
---gpus '"device=0,1"'              # Grant specific GPUs
-```
-
----
-
-## 8.4 GPU Setup — AMD ROCm
-
-### Host Requirements
-
-| 组件 | 最低版本 |
-|------|---------|
-| AMD Driver | 6.3+ (kfd module) |
-| ROCm | 5.x or 6.x |
-| Docker | 20.10+ |
-
-### Installation
-
-```bash
-# Verify GPU detection
-ls /dev/kfd /dev/dri
-ls -la /dev/dri/by-path/
-
-# In docker run:
---device /dev/kfd --device /dev/dri \
---group-add video
+```mermaid
+flowchart TD
+    USER[IDE 客户端 / 浏览器] -->|HTTP| PROXY[反向代理\nNginx / Caddy / Traefik]
+    PROXY -->|TLS| SERVE[tabby serve\n监听 0.0.0.0:8080]
+    SERVE -->|加载| MODEL[模型缓存\nTABBY_MODEL_CACHE_ROOT]
+    SERVE -->|嵌入索引| IDX[代码索引目录\nindex_dir]
+    SERVE -->|读写| DB[(SQLite WAL\nTABBY_ROOT/ee/db.sqlite)]
+    SERVE -->|管理界面| WEB[EE Web 管理界面]
 ```
 
 ---
 
-## 8.5 CPU-only Deployment
+## 2. 开发视角：当前代码怎样实现
 
-### RAM Requirements
+### 2.1 实现地图：进程、入口、注册点、核心源码与测试
 
-| 模型大小 | 最小 RAM | 推荐 RAM |
-|---------|---------|---------|
-| 1B (Q4) | 6 GB | 8 GB |
-| 3B (Q4) | 8 GB | 12 GB |
-| 7B (Q4) | 10 GB | 16 GB |
-| 7B (FP16) | 16 GB | 32 GB |
-| 13B+ | 24 GB+ | 64 GB+ |
+| 组件 | 入口 | 核心源码 |
+|------|------|---------|
+| CLI 主入口 | `crates/tabby/src/main.rs` · `main` `+0` | `enum Commands` `+0`（Serve/Download）、`Device` `+0` |
+| serve 子命令 | `crates/tabby/src/serve.rs` · `main` `+0` | `struct ServeArgs` `+0`、`merge_args` `+0`、`api_router` `+0`、`load_model` `+0` |
+| download 子命令 | `crates/tabby/src/download.rs` · `main` `+0` | `struct DownloadArgs` `+0` |
+| 数据目录 | `crates/tabby-common/src/path.rs` · `tabby_root` `+0` | `models_dir` `+0`、`config_file` `+0`、`repositories_dir` `+0`、`index_dir` `+0`、`events_dir` `+0` |
+| EE 路径 | `ee/tabby-webserver/src/path.rs` · `tabby_ee_root` `+0` | `db_file` `+0`、`background_jobs_dir` `+0` |
+| 模型下载 | `crates/tabby-download/src/lib.rs` · `download_model` `+0` | `get_download_host` `+0`、`get_huggingface_mirror_host` `+0` |
+| 配置加载 | `crates/tabby-common/src/config.rs` · `load` `+0` | `struct ServerConfig`、`struct ModelConfigGroup`、`struct CompletionConfig` |
+| Docker | `docker/Dockerfile.cuda` / `docker/Dockerfile.rocm` | `.github/workflows/docker.yml` |
+| 数据库 | `ee/tabby-db/src/lib.rs` | `ee/tabby-db/schema/schema.sql`（26 业务表）、`migrations/`（49 组） |
 
-### Performance Expectations (CPU)
+### 2.2 技术前置条件
 
-| 模型 | tokens/s (M1 MacBook) | tokens/s (8-core Intel) |
-|------|----------------------|------------------------|
-| StarCoder-1B (Q4) | ~50 | ~25 |
-| Qwen2.5-Coder-7B (Q4) | ~15 | ~8 |
+- **编译 feature**：`crates/tabby/Cargo.toml` `[features]`：`default = ["ee", "llama-cpp-server/binary"]`、`ee`、`cuda`、`rocm`、`vulkan`、`static-ssl`、`prod = ["ee", "tabby-webserver/prod"]`。**无 `metal`**。`llama-cpp-server` 的 `cuda/rocm/vulkan` 都只是 `["binary"]`。
+- **数据布局**：`TABBY_ROOT` 默认 `~/.tabby`（`path.rs` 懒加载静态 `TABBY_ROOT`）。子目录：`config.toml`、`models/`、`repositories/`、`index/`、`events/`、`usage_anonymous_id`。
+- **EE 数据库**：`<TABBY_ROOT>/ee/db.sqlite`（`prod`）或 `dev-db.sqlite`（默认 dev 构建），由 `db_file` `+0` 决定；`background_jobs_dir` 为 `jobs/`（prod）/ `dev-jobs/`。
+- **鉴权**：JWT（access 30 分钟，`ee/tabby-webserver/src/jwt.rs` · `generate_jwt` `+0`）+ refresh token（7 天，`ee/tabby-db/src/refresh_tokens.rs` · `impl DbConn` · `create_refresh_token` `+0` 写 `+7 days`）。
+- **日志**：tracing 到 stdout；**不读 `RUST_LOG`**（全仓 grep 无命中）。
+- **CORS**：API 路由直接挂 `CorsLayer::permissive()`（`crates/tabby/src/routes/mod.rs`），收紧只能在反向代理层做。
 
----
+### 2.3 开发调用图
 
-## 8.6 Reverse Proxy Setup
+```mermaid
+sequenceDiagram
+    participant CLI as clap (Cli)
+    participant MAIN as main (main.rs)
+    participant SRV as serve::main (serve.rs)
+    participant CFG as Config::load (config.rs)
+    participant MODEL as load_model (serve.rs)
+    participant API as api_router (serve.rs)
 
-### Nginx Configuration
-
-```nginx
-server {
-    listen 443 ssl http2;
-    server_name tabby.yourcompany.com;
-
-    # SSL certificates (use Let's Encrypt)
-    ssl_certificate /etc/letsencrypt/live/tabby.yourcompany.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/tabby.yourcompany.com/privkey.pem;
-
-    # Security headers
-    add_header X-Frame-Options "SAMEORIGIN" always;
-    add_header X-Content-Type-Options "nosniff" always;
-
-    client_max_body_size 100M;
-
-    location / {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-
-        # WebSocket support (for chat streaming)
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-
-        # SSE / streaming support
-        proxy_buffering off;
-        proxy_cache off;
-        proxy_read_timeout 300s;
-    }
-}
-
-# HTTP → HTTPS redirect
-server {
-    listen 80;
-    server_name tabby.yourcompany.com;
-    return 301 https://$host$request_uri;
-}
+    CLI->>MAIN: Cli::parse()
+    MAIN->>MAIN: otel::init_tracing_subscriber(otlp_endpoint)
+    MAIN->>CFG: Config::load()（读 config.toml，失败回落 Default）
+    MAIN->>MAIN: create_dir_all(tabby_root) + chmod 0o700
+    MAIN->>SRV: match Commands::Serve(args)
+    SRV->>CFG: merge_args(config, args)（warn 覆盖 completion/chat 模型）
+    SRV->>MODEL: load_model(...)（按 device 选 GPU 层数）
+    SRV->>API: api_router(args, config, ...)
 ```
 
-### Caddy Configuration
+### 2.4 机制：CLI 与真实参数
 
-```caddyfile
-tabby.yourcompany.com {
-    reverse_proxy localhost:8080
+**`main.rs`**：`Cli` 只有一个 `--otlp-endpoint`（隐藏）。`main` 流程：`Cli::parse` → `otel::init_tracing_subscriber(cli.otlp_endpoint)` → `Config::load()` → `create_dir_all(tabby_root)`（unix 下 `chmod 0o700`）→ match `Serve`/`Download`。
 
-    # Automatic HTTPS (TLS cert)
-    tls admin@yourcompany.com
+**`struct ServeArgs`**（`+0`）字段：`--model`、`--chat-model`、`--host`（默认 `0.0.0.0`）、`--port`（默认 `8080`）、`--device`（默认 `Device::Cpu`）、`--chat-device`（`Option<Device>`，`requires("chat_model")`）、`--parallelism`（默认 `1`）、`--no-webserver`（`#[cfg(feature="ee")]` 隐藏）。
 
-    header {
-        X-Frame-Options "SAMEORIGIN"
-        X-Content-Type-Options "nosniff"
-    }
+**`merge_args`**：若 CLI 传了 `--model`/`--chat-model`，覆盖 `config.model.completion/.chat`，并 `warn!("Overriding completion model from config.toml")`。
 
-    encode gzip zstd
-}
-```
+**`to_local_config`**（`crates/tabby/src/main.rs` · `to_local_config` `+0`）：`num_gpu_layers` = `device != Cpu` ? `LLAMA_CPP_N_GPU_LAYERS` 默认 9999 : 0；`enable_fast_attention` = `LLAMA_CPP_FAST_ATTENTION` 是否存在。
 
-### Traefik Configuration (Docker Swarm/K8s)
+**`Device`**（`crates/tabby/src/main.rs` · `enum Device` `+0`）：`cpu/cuda/rocm/metal/vulkan`。`metal` 是死值（serve 路径从未匹配；`llama-cpp-server` 无 metal feature）。
 
-```yaml
-# docker-compose.yml for Traefik
-services:
-  tabby:
-    labels:
-      - "traefik.http.routers.tabby.rule=Host(`tabby.yourcompany.com`)"
-      - "traefik.http.routers.tabby.tls=true"
-      - "traefik.http.services.tabby.loadbalancer.server.port=8080"
-```
+### 2.5 机制：Docker 镜像与环境变量
 
----
+**CI 构建**（`.github/workflows/docker.yml`）：matrix `device-type: [cuda]`；镜像 `ghcr.io/tabbyml/tabby` + `tabbyml/tabby`（`IMAGE_NAME=${GITHUB_REPOSITORY,,}${IMAGE_SUFFIX}`）；tag：分支 → `{{branch}}-{{sha}}`，schedule → `nightly` + `YYYYMMDD`，`v*` tag → semver + `latest`；release 另发 `-cuda11`（CUDA 11.7.1）。`RUST_TOOLCHAIN=1.82.0`，`CUDA_VERSION=12.4.1`（构建），运行时镜像 `nvidia/cuda:${VER}-runtime-ubuntu22.04`。
 
-## 8.7 Cloud Deployment Guides
+**Dockerfile.cuda**（90 行）：构建 `cargo build --no-default-features --features cuda,prod --release --package tabby`；把 `llama-server`+`tabby` 拷到 `/opt/tabby/bin/`，并 `cp tabby tabby-cpu`（"For compatibility with the legacy cpu build"）；运行时装 `git curl unzip openssh-client ca-certificates libgomp1`、`katana v1.1.2`、`git config --system --add safe.directory "*"`、`libnvidia-ml.so` symlink（amd64，GPU stats）；`ENV PATH+=/opt/tabby/bin`、`ENV TABBY_ROOT=/data`；`ENTRYPOINT ["/opt/tabby/bin/tabby"]`。
 
-### AWS (EC2 + CUDA)
+**Dockerfile.rocm**（77 行）：`ROCM_VERSION=5.7.1`，base `rocm/dev-ubuntu-22.04:5.7.1-complete`；`cargo build --no-default-features --features rocm,prod`；运行时加 `libssl3 rocblas hipblas libgomp1`；同样 `tabby-cpu` 拷贝 + `TABBY_ROOT=/data`。**未接入 docker.yml 自动发布**（需自建）。
 
-> 仓库内的官方 GPU 云指南实测是 SkyPilot：`website/docs/references/cloud-deployment/skypilot/index.md` + `tabby.yaml`。下面的裸 EC2 命令是通用示例（仓库中不存在对应脚本），注意 CUDA 镜像没有 `:cuda` tag，默认 entrypoint 就是 CUDA 构建：
+**环境变量（实测）**：
 
-```bash
-# Launch an instance with GPU
-aws ec2 run-instances \
-  --instance-type g5.xlarge \    # 1x A10G, 4 vCPU, 24GB RAM
-  --ami ami-0xxxxxxx \           # Ubuntu 22.04 AMI
-  --security-group-ids sg-xxxxxx \
-  --key-name my-key
+| 变量 | 作用 | 锚点 |
+|------|------|------|
+| `TABBY_ROOT` | 数据根目录（默认 `~/.tabby`） | `crates/tabby-common/src/path.rs` · `tabby_root` `+0` |
+| `TABBY_MODEL_CACHE_ROOT` | 模型缓存重定向 | `crates/tabby-common/src/path.rs` · `models_dir` `+0` |
+| `TABBY_DOWNLOAD_HOST` | 模型下载域名（默认 huggingface.co） | `crates/tabby-download/src/lib.rs` · `get_download_host` `+0` |
+| `TABBY_HUGGINGFACE_HOST_OVERRIDE` | HF 镜像域名（modelscope） | `crates/tabby-download/src/lib.rs` · `get_huggingface_mirror_host` `+0` |
+| `TABBY_EMBEDDING_ENABLED` | 嵌入索引开关（必须是 `yes`） | `crates/tabby-common/src/config.rs` · `is_embedding_service_enabled` |
+| `TABBY_DISABLE_USAGE_COLLECTION` | 关闭匿名用量上报（仅存在性） | `crates/tabby-common/src/usage.rs` |
+| `TABBY_CRAWL_ENABLE_HEADLESS` | 爬虫 headless 模式 | `crates/tabby-crawler/src/lib.rs` · `crawl_url` `+0` |
+| `LLAMA_CPP_N_GPU_LAYERS` | GPU 层数（默认 9999） | `crates/tabby/src/main.rs` · `to_local_config` `+0` |
+| `LLAMA_CPP_FAST_ATTENTION` | 快速注意力开关 | `crates/tabby/src/main.rs` · `to_local_config` `+0` |
 
-# On the instance
-sudo apt update && sudo apt install -y docker.io curl git
-sudo usermod -aG docker $USER
-newgrp docker
+> 监听地址/端口**不是**环境变量，而是 `serve --host/--port`。`TABBY_REGISTRATION_DISABLED`、`TABBY_LOG_FORMAT`、`RUST_LOG` 均不存在。
 
-docker run -d --gpus all -p 8080:8080 -v ~/.tabby:/data \
-  tabbyml/tabby \
-  serve --model Qwen2.5-Coder-7B --device cuda
-```
+### 2.6 机制：TABBY_ROOT 布局与数据库路径
 
-### HuggingFace Spaces
+**布局**（`crates/tabby-common/src/path.rs`）：`TABBY_ROOT` 懒加载（`env TABBY_ROOT else home/.tabby`）；`config_file` = `<root>/config.toml`；`repositories_dir` = `<root>/repositories`；`index_dir` = `<root>/index`；`models_dir` = `TABBY_MODEL_CACHE_ROOT` 或 `<root>/models`；`events_dir` = `<root>/events`；`usage_id_file` = `<root>/usage_anonymous_id`。
 
-Tabby **没有发布 Python 包**（不存在 `pip install tabby`，也没有 `from tabby import TabbyServer` 这样的 API），HF Spaces 走的是 **Docker Space**：复制官方模板 space `TabbyML/tabby-template-space` 即可，详见 `website/docs/references/cloud-deployment/hugging-face/index.md`。
+**EE 路径**（`ee/tabby-webserver/src/path.rs`）：`tabby_ee_root` `+0` = `<root>/ee`；`db_file` `+0` = `prod` → `db.sqlite`，否则 `dev-db.sqlite`；`background_jobs_dir` = `jobs/`（prod）/ `dev-jobs/`。
 
-要点（照该文档写死的事实）：
-- Space 起来后得到形如 `https://UserName-SpaceName.hf.space` 的 Direct URL，把它填进 IDE 插件的 endpoint。
-- Private Space 需要鉴权：编辑 **agent 侧**配置 `~/.tabby-client/agent/config.toml`，解开 `[server]` 与 `[server.requestHeaders]` 两段，用 HF Access Token 拼 Authorization 头。
-- 官方文档本身也镜像在 huggingface 的 `spaces-sdks-docker-tabby` 页面。
+**数据库**：SQLite + WAL（`ee/tabby-db/src/lib.rs` · `impl DbConn` `.journal_mode(Wal)`）；26 张业务表（`schema.sql` 28 CREATE TABLE 减 `_sqlx_migrations`/`sqlite_sequence`）；49 组迁移（up/down 成对，0001→0050 缺 0032）。
 
-### BentoML Deployment
+### 2.7 机制：反向代理 / 云部署
 
-仓库里有可直接照抄的样例，位于 `website/docs/references/cloud-deployment/bentoml/`：`bentodeploy.yaml`、`service.py`、`setup-docker.sh`、`index.md`（**没有 `bento.yml` 这个文件**）。
+**反向代理**：
+- **Nginx**：`proxy_pass http://127.0.0.1:8080`；SSE 流式需 `proxy_buffering off`、`proxy_cache off`、`proxy_read_timeout 300s`；chat 流式是 SSE 不是 WebSocket，故不需要 `Upgrade`/`Connection` 头。
+- **Caddy**：仓库真实参考栈是 `experimental/deploy/Caddyfile`——`http://*:8080`，`handle_path /repos*` → klaus:8080（`header_up X-Script-Name "/repos"`），`handle_path /*` → tabby:8080。
+- **Traefik**：标准 `Host()` + `tls=true` + `loadbalancer.server.port=8080` 标签（通用示例）。
 
-真实形态与常见想象的差别：BentoML 侧不是「一条 `docker run`」，而是用 Python service 以子进程方式拉起 tabby，再用 ASGI proxy 转发。
-```python
-# website/docs/references/cloud-deployment/bentoml/service.py（节选）
-class TabbyServer:
-    def __init__(self, model_id: str, chat_model_id: str) -> None:
-        self.launcher = subprocess.Popen(
-            ["tabby", "serve", "--model", model_id, "--chat-model", chat_model_id,
-             "--device", "cuda", "--port", "8000"]
-        )
-...
-app = asgi_proxy("http://127.0.0.1:8000")
+**云部署**（官方路径全部基于 Docker 镜像，**无 PyPI 包**）：
+- **SkyPilot**：`website/docs/references/cloud-deployment/skypilot/index.md` + `tabby.yaml`。
+- **HF Space**：Docker Space，复制模板 `TabbyML/tabby-template-space`；Private Space 在 agent 侧 `~/.tabby-client/agent/config.toml` 配 `[server.requestHeaders]` 的 Authorization 头。
+- **BentoML**：`website/docs/references/cloud-deployment/bentoml/`（`bentodeploy.yaml`、`service.py`、`setup-docker.sh`、`index.md`）；用 Python `subprocess` 拉起 tabby + `asgi_proxy` 转发；`bentodeploy.yaml` 设 `TABBY_MODEL_CACHE_ROOT=/home/bentoml/tabby-models`。
+- **Modal**：`website/docs/references/cloud-deployment/modal/`（`index.md` + `app.py`）；镜像构建时清空 ENTRYPOINT、用 `/opt/tabby/bin/tabby download` 预下载权重，`@asgi_app` 内拉起 `tabby serve` 后 `asgi_proxy` 转发。
 
-@bentoml.service(resources={"gpu": 1, "gpu_type": "nvidia-l4"}, traffic={"timeout": 10})
-@bentoml.mount_asgi_app(app, path="/")
-class Tabby:
-    @bentoml.on_deployment
-    def prepare(): download_tabby_dir("tabby-local")
-    @bentoml.on_shutdown
-    def shutdown(self): upload_tabby_dir("tabby-local")
-```
-`bentodeploy.yaml` 的 `name: tabby` + `bento: ./`，并用 envs 设 `TABBY_MODEL_CACHE_ROOT=/home/bentoml/tabby-models`（这正是 `crates/tabby-common/src/path.rs · models_dir()` 认的那个环境变量，用来把模型缓存放进可持久化的卷）与一组 `RCLONE_CONFIG_R2_*` 用于部署前后打包/还原 `~/.tabby`。
+> `experimental/deploy/docker-compose.yaml` 的 `scheduler` 服务命令是 **stale**：当前 `enum Commands` 没有 `scheduler` 子命令。
 
-### Modal / Skypilot
+### 2.8 机制：生产加固
 
-- Modal 官方指南与脚本实测在 `website/docs/references/cloud-deployment/modal/`（`index.md` + `app.py`）。`app.py` 的真实形态：`IMAGE_NAME = "tabbyml/tabby"`，`MODEL_ID / CHAT_MODEL_ID / EMBEDDING_MODEL_ID / GPU_CONFIG(gpu.T4())` 常量；构建镜像时清空 ENTRYPOINT、用 `/opt/tabby/bin/tabby download` 预下载权重（省冷启动）；`@asgi_app` 函数内拉起 `tabby serve` 后 `asgi_proxy` 转发。仓库内另有两个可直接照抄的 Modal 脚本：`python/tabby-loadtest/server.py`（压测栈）与 `python/tabby-eval/modal/predict.py`（评估栈）。旧文档写的 `pip install tabby[cpu]` 不存在——PyPI 没有 tabby 包，只能基于 docker 镜像。
-- SkyPilot 指南：`website/docs/references/cloud-deployment/skypilot/index.md` + 同目录 `tabby.yaml`。
-
----
-
-## 8.8 Production Hardening
-
-### Security Checklist
-
-| 项目 | 配置方式 |
-|------|---------|
-| HTTPS 强制 | Nginx/Caddy TLS 配置 + HTTP→HTTPS redirect |
-| 身份认证 | EE OAuth/LDAP; Free: JWT token for all API |
+| 项 | 配置方式 |
+|----|---------|
+| HTTPS 强制 | 反向代理 TLS + HTTP→HTTPS redirect |
+| 身份认证 | EE OAuth/LDAP；Community/Team/Enterprise 三档 License（非 Free/Pro/Enterprise） |
 | Rate Limiting | Admin Panel → Security Settings |
-| CORS | 实测 API 路由直接挂 `CorsLayer::permissive()`（`crates/tabby/src/routes/mod.rs`），仓库中没有 `cors_allow_origins` 这类配置项——要收紧只能在反向代理层做 |
-| Secret Management | API keys in env vars (not config files) |
-| DB Backup | Daily SQLite WAL backup (见 8.9) |
-| Logging | logkit/tracing 输出到 stdout；实测代码不读 `RUST_LOG` 环境变量（不存在该开关） |
+| CORS | 路由直接 `CorsLayer::permissive()`，收紧只能在代理层 |
+| Secret | API keys 在环境变量，不落 config 文件 |
+| DB 备份 | `sqlite3 .backup`（见 2.9） |
+| 日志 | tracing → stdout；不读 `RUST_LOG` |
 
-### Environment Variables (Production)
+### 2.9 机制：数据库备份与恢复
 
-```bash
-# 实测全仓 env::var 读取的 TABBY_* 变量（不是旧文档臆造的 TABBY_HOST/TABBY_PORT 等）：
-export TABBY_ROOT=$HOME/.tabby             # crates/tabby-common/src/path.rs · TABBY_ROOT
-export TABBY_MODEL_CACHE_ROOT=/data/models # 模型缓存重定向（同文件 models_dir()）
-export TABBY_DISABLE_USAGE_COLLECTION=1    # crates/tabby-common/src/usage.rs 匿名用量上报开关
-export TABBY_DOWNLOAD_HOST=...             # crates/tabby-download/src/lib.rs 模型下载域名
-export TABBY_HUGGINGFACE_HOST_OVERRIDE=... # HF 域名覆盖（modelscope 镜像，同文件）
-export TABBY_EMBEDDING_ENABLED=...         # crates/tabby-common/src/config.rs
-export TABBY_CRAWL_ENABLE_HEADLESS=1       # crates/tabby-crawler/src/lib.rs
+**DB 位置**：`~/.tabby/ee/db.sqlite`（prod）/ `dev-db.sqlite`（dev 构建），由 `ee/tabby-webserver/src/path.rs` · `db_file` `+0` 决定。**不是** `~/.tabby/db/default.sqlite`。
 
-# 监听地址/端口不是环境变量，而是 serve 参数：
-# tabby serve --host <0.0.0.0> --port <8080>（默认值见 crates/tabby/src/serve.rs · ServeArgs）
-# 注册开关也不走 env：在 Admin Panel（EE）里控制；TABBY_REGISTRATION_DISABLED / TABBY_LOG_FORMAT 不存在
-```
-
----
-
-## 8.9 Database Backup & Restore
-
-> DB 文件的真实位置由 `ee/tabby-webserver/src/path.rs · db_file()` 决定：`~/.tabby/ee/db.sqlite`（`prod` feature）或 `~/.tabby/ee/dev-db.sqlite`（默认 dev 构建），目录是 `tabby_ee_root()` = `tabby_root()/ee`。**不是** `~/.tabby/db/default.sqlite`，也不是 `webserver.db`。
-
-### SQLite Backup Procedures
+**备份**：
 
 ```bash
 DB=~/.tabby/ee/db.sqlite   # dev 构建下是 ~/.tabby/ee/dev-db.sqlite
 
-# Method 1: .backup (safe, no downtime; SQLite 自带的在线备份命令)
+# 推荐：.backup（在线、一致快照，无停机）
 sqlite3 "$DB" ".backup /backup/tabby-$(date +%Y%m%d).db"
 
-# Method 2: SQL dump (文本导出，便于人工核对 / 迁移到别的引擎)
+# 文本导出（便于人工核对/迁移）
 sqlite3 "$DB" ".dump" > /backup/tabby.sql
 
-# Method 3: 先做 WAL checkpoint 把 -wal 里的内容压回主库，再复制
+# 先 checkpoint 再复制（进程仍在写时**不**保证一致快照，仅作参考）
 sqlite3 "$DB" "PRAGMA wal_checkpoint(TRUNCATE);"
 cp "$DB" /backup/tabby-$(date +%Y%m%d).db
 ```
 
-> WAL 是在 `ee/tabby-db/src/lib.rs` 里用 `SqliteConnectOptions::journal_mode(Wal)` 打开的（文件头注释引用了两篇关于启用 WAL 的资料），所以上面第 3 种做法在进程仍在写时并**不**保证一致快照——要真正稳妥，用 Method 1 的 `.backup`。
+> 因为 `ee/tabby-db/src/lib.rs` 用 `SqliteConnectOptions::journal_mode(Wal)` 打开 WAL，进程在写时直接 `cp` 主库文件**不**保证一致快照；要稳妥用 `.backup`。
 
-### Automated Backup Script
+**恢复**：先停 `tabby`（`docker compose down tabby` 或 kill 进程），替换 DB 文件，再启动。
 
-> 仓库里**没有** `backup-tabby.sh`（根 `ci/` 只有 `package-from-upstream.sh` 与 `prepare_build_environment.{sh,ps1}`）。下面是一段自建脚本示例，放到自己的 cron 里即可。
+**迁移**：`ee/tabby-db/migrations/` 每个迁移是成对 up/down（可回滚，运行期默认向前）；迁移前先备份。
 
-```bash
-#!/bin/bash
-# 自建脚本示例（仓库中不存在此文件）：backup-tabby.sh
-BACKUP_DIR="/backup/tabby"
-TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-mkdir -p "$BACKUP_DIR"
+### 测试
 
-DB="${TABBY_ROOT:-$HOME/.tabby}/ee/db.sqlite"
-sqlite3 "$DB" ".backup '$BACKUP_DIR/tabby_$TIMESTAMP.db'"
+- CLI 参数（`ServeArgs`/`DownloadArgs`）：clap 派生，无专门单测；`merge_args`/`to_local_config` 亦无单测。
+- 路径函数（`path.rs`）：无单测。
+- 数据库迁移：`sqlx` 编译期 `migrate!` 校验（`ee/tabby-db/src/lib.rs`），运行期默认向前应用。
+- Docker 构建：CI 实测（`.github/workflows/docker.yml`），本地无单测。
 
-# Keep last 30 days
-find "$BACKUP_DIR" -name "tabby_*.db" -mtime +30 -delete
+---
 
-echo "Backup saved: $BACKUP_DIR/tabby_$TIMESTAMP.db"
-```
+## 3. 验证、缺口与后续修改
 
-### Restore from Backup
+### 3.1 代码回核与生产实测记录
 
-```bash
-# Stop tabby first
-docker compose down tabby
+| 结论 | 核验方式 | 结果 |
+|------|---------|------|
+| `enum Commands` 只有 Serve/Download | 读 `crates/tabby/src/main.rs` | ✅（`scheduler` 不存在） |
+| `ServeArgs` 字段 | 读 `crates/tabby/src/serve.rs` | ✅ 8 字段 |
+| `DownloadArgs` 只有 2 字段 | 读 `crates/tabby/src/download.rs` | ✅ |
+| `Device` 含 metal 死值 | 读 `crates/tabby/src/main.rs` + `llama-cpp-server/Cargo.toml` | ✅ |
+| `TABBY_ROOT`/`models_dir` 路径 | 读 `crates/tabby-common/src/path.rs` | ✅ |
+| `db_file` 位置 | 读 `ee/tabby-webserver/src/path.rs` | ✅ |
+| access/refresh token 周期 | 读 `jwt.rs` + `refresh_tokens.rs` | ✅ 30 分钟 / 7 天 |
+| Docker 默认 CUDA | 读 `.github/workflows/docker.yml` + `Dockerfile.cuda` | ✅ |
+| 无 Redis | grep 全仓 | ✅ |
+| 26 张业务表 | `schema.sql` CREATE TABLE 计数 | ✅（SPEC §4 底账） |
 
-# Replace DB file
-cp /backup/tabby_20250101_120000.db ~/.tabby/ee/db.sqlite
+### 3.2 已知缺口和待验证事项
 
-# Start tabby again
-docker compose up -d tabby
-```
+- [ ] **GPU 二进制选择**：Dockerfile 里 `tabby` 是 CUDA 构建、`tabby-cpu` 是同一构建的 CPU 入口（`--device cpu` 由运行时参数控制），未做 CPU 机器上 `--device cuda` 的实际失败路径实测。
+- [ ] **ROCm 自建镜像**：`Dockerfile.rocm` 未接入 CI 自动发布，`docker build` 实测通过情况未记录（需在 AMD 机器验证）。
+- [ ] **反向代理 SSE**：Nginx/Caddy 的流式超时参数未做真实长响应实测。
+- [ ] **恢复流程**：未在真实生产库上验证过 `docker compose down` → 替换 DB → `up` 的完整恢复。
+- [ ] **迁移回滚**：`sqlx migrate revert`（或 down 脚本）的实际行为未验证，仅确认 up/down 文件成对存在。
 
-### Migration Safety
+### 3.3 本篇纠正清单（相对旧版）
 
-- All migrations use `sqlx-migrate-validate` at compile time
-- 实测并非「forward-only」：`ee/tabby-db/migrations/` 里每个迁移都是成对的 up/down 文件（如 `0001_registration-token-table.up.sql` 与 `0001_registration-token-table.down.sql`），可回滚，只是运行期默认向前应用
-- Before migrating: always backup SQLite DB file
-- Check migration history: `ee/tabby-db/migrations/` directory
+| 旧版 | 新版 |
+|------|------|
+| `TABBY_HOST`/`TABBY_PORT` 环境变量 | 不存在；监听是 `serve --host/--port` |
+| `TABBY_REGISTRATION_DISABLED`/`TABBY_LOG_FORMAT`/`RUST_LOG` | 均不存在 |
+| 有 `:cuda`/`:rocm` 镜像 tag | 没有；默认即 CUDA，ROCm 需自建 |
+| `TABBY_EMBEDDING_ENABLED=1` | 必须是 `yes`（`is_embedding_service_enabled`） |
+| `scheduler` 子命令可用 | `enum Commands` 无 `scheduler`（experimental compose 的 `command: scheduler` 是 stale） |
+| DB 位置 `~/.tabby/db/default.sqlite` | `~/.tabby/ee/db.sqlite`（prod）/ `dev-db.sqlite`（dev） |
+| License「Free/Pro/Enterprise」 | Community/Team/Enterprise 三档 |

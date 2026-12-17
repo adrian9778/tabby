@@ -1,10 +1,39 @@
 # 第一章：快速开始 & 概述
 
-## 1.1 What is Tabby?
+> 代码基准 `adrian@7d7bf73`（2026-12-16，工作区含未提交改动）。**代码侧零漂移已实测**：`3424897..HEAD` 无提交触碰 `crates/ ee/ python/ Cargo.toml`，本篇是「按骨架重排 + 回源码复核」。
+> 范围：从「拿到一台机器」到「IDE 里出现补全」的全路径。**不覆盖** API 逐条参数（第五章）、模型提供商全量清单（第六章）、EE 管理操作（第九章）。
+
+## 0. 结论速览
+
+### 0.1 一句话
+
+Tabby 是一个**自托管**的 AI 代码助手：一个 Rust/Axum 二进制同时提供 IDE 用的 HTTP 补全/Chat 接口和企业版 Admin（GraphQL + SQLite + 后台任务），靠 Docker 镜像或源码构建跑起来，IDE 端是一个共享的 TypeScript agent。
+
+### 0.2 关键结论
+
+| # | 结论 | 说明 |
+|---|------|------|
+| 1 | 官方 **只有 CUDA 一个 Docker 镜像** | CI matrix `device-type: [cuda]`；`:cuda`/`:rocm` 不是真实 tag，ROCm 需自 build；**无 CPU 镜像** |
+| 2 | 官方镜像**含 EE** | 构建命令是 `cargo build --no-default-features --features cuda,prod --release --package tabby`，`prod = ["ee", "tabby-webserver/prod"]` |
+| 3 | `ee` 在 default features 里 | 默认 `cargo build --release` **就含 EE**；要排除必须显式 `--no-default-features` |
+| 4 | `tabby` 只有两个子命令 | `serve`、`download`；`serve` 是**位置参数**不是 `--serve` |
+| 5 | 配置只有一个文件 | `~/.tabby/config.toml`（`TABBY_ROOT` 可覆盖），**只有 TOML**；没有 YAML、没有 `${ENV}` 展开 |
+| 6 | 本地模型两个「默认值」不同 | 配置文件默认 `parallelism = 4`，**CLI** `--parallelism` 默认 `1` |
+| 7 | `/v1/health` 是配置快照不是状态机 | 无 `state` 字段；进程活着就 200，模型没配好不会 503（改为对应接口 501） |
+| 8 | 5 种推理 device | `cpu`/`cuda`/`rocm`/`metal`/`vulkan`；但**没有 `metal` feature**（Apple 硅由 llama.cpp 默认启用） |
+| 9 | 首次注册后不是「关闭注册入口」 | 变成「需要匹配 email 的邀请码」或「SMTP + 允许域名非空」的自助注册 |
+| 10 | 客户端与服务器配置是两个目录 | 服务器 `~/.tabby/`；客户端 `~/.tabby-client/agent/config.toml` |
+
+**适用范围**：本地单机、Docker 单实例、Apple 硅 Homebrew。**不做什么**：不描述多实例 HA、K8s operator、Redis 队列——仓库里不存在这些机制。
+
+---
+## 1. 生产视角：实际怎么用、会得到什么
+
+### 1.1 What is Tabby?
 
 **Tabby** 是一个自托管的开源 AI 代码助手，作为 GitHub Copilot 的开源替代方案。它由 [TabbyML](https://github.com/TabbyML/tabby) 维护，workspace 版本 `0.33.0-dev.0`（本仓库当前 `Cargo.toml` 实测）。
 
-### 核心定位
+#### 核心定位
 
 | 维度 | 说明 |
 |------|------|
@@ -14,7 +43,7 @@
 | **模型灵活** | 本地 GGUF（llama.cpp）、Ollama、以及 `http` 类的外部 API（OpenAI 兼容 / Mistral / Azure / HuggingFace / HuggingFace Text Generation Inference / Ollama 等） |
 | **消费级硬件** | 支持 CPU / CUDA / ROCm / Metal / Vulkan 五种 device（实测 `crates/tabby/src/main.rs` · `enum Device` `+0`） |
 
-### 核心能力
+#### 核心能力
 
 1. **代码补全** — Inline completion（FIM: Fill-in-the-Middle），由 `[completion] max_input_length` / `max_decoding_tokens` 约束生成规模
 2. **对话问答** — Chat completions + RAG（检索增强生成），可关联内部代码库/文档
@@ -23,8 +52,7 @@
 5. **跨 IDE 支持** — VS Code、IntelliJ 平台、Vim/Neovim、Eclipse（Eclipse 客户端仍在开发中，见 §1.7）
 
 > 许可信息有一处**仓库内自相矛盾**：`crates/tabby/src/serve.rs` 里 `ApiDoc` 的 `info.license` 声明的是 **Apache 2.0**，而仓库根 `LICENSE` 与各 crate 头部标注的是 **MIT**。以 `LICENSE` 文件为准，详见第十四章。
-
-## 1.2 Architecture at a Glance
+### 1.2 Architecture at a Glance
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
@@ -67,7 +95,7 @@
 
 > 两个易被架构漏掉的实体：`/metrics`（axum-prometheus HTTP 指标）和 `/v1beta/models` 都注册在开源 core 上；EE 的 SMTP **发送**逻辑在 `ee/tabby-webserver/src/service/email/`，而 `ee/tabby-email` 只是一个**不含 `Cargo.toml` 的邮件模板工程**（Handlebars 模板 + `package.json`），它不是 Rust crate。
 
-### 开源 vs 企业版边界
+#### 开源 vs 企业版边界
 
 | 功能 | 开源 Core | Enterprise Edition |
 |------|:---------:|:------------------:|
@@ -90,10 +118,9 @@
 | User Groups / Notifications | | ✅ |
 
 > `/v1/*` 与 `/v1beta/*` 是否需要 Bearer token，取决于 EE webserver 是否启用 —— 纯开源 core 直接放行，EE 会拦。详见第五章 §5.1.2。
+### 1.3 System Requirements
 
-## 1.3 System Requirements
-
-### 硬件维度：仓库能证实的只有这些
+#### 硬件维度：仓库能证实的只有这些
 
 | 事实 | 出处 |
 |------|------|
@@ -109,17 +136,16 @@
 > **关于「几核几 G 能跑」**：官方仓库（README、`website/docs/`）**没有**给出 CPU 核数 / 内存 / 磁盘的最低配置表，各量化档位的模型体积也没有权威清单。这类数字属于运行时经验，且与量化档位强相关，本文不编造。要看某个模型的真实 GGUF 体积与推荐显存，请查 HuggingFace 上的模型仓库（registry 里的 `model_id` 即对应组织，例如 `TabbyML/StarCoder-1B`），或按第十二章的 `[model.completion.local] num_gpu_layers` 自行调档。
 > `parallelism` 是唯一能直接控制显存占用的配置项，注释里写明「increasing this number will have a significant impact on the memory requirement e.g., GPU vRAM」（`crates/tabby/src/serve.rs` · `ServeArgs` 中 `--parallelism` 的 doc comment）。
 
-### 容量规划的两个真实杠杆
+#### 容量规划的两个真实杠杆
 
 | 杠杆 | 效果 |
 |------|------|
 | `--parallelism N`（或 `parallelism` 配置） | 并发 slot 数 ↑ ⇒ 吞吐 ↑、显存 ↑ |
 | `num_gpu_layers`（默认 9999 = 全放 GPU） | 调小 ⇒ 部分层落 CPU，显存 ↓、延迟 ↑ |
 | `context_size`（默认 4096） | 调小 ⇒ KV cache 显存 ↓ |
+### 1.4 Quick Install (Docker) — 推荐方式
 
-## 1.4 Quick Install (Docker) — 推荐方式
-
-### 镜像事实（先读这段，避免照抄社区里的错 tag）
+#### 镜像事实（先读这段，避免照抄社区里的错 tag）
 
 实测 `.github/workflows/docker.yml`：
 
@@ -137,7 +163,7 @@
 
 > **纠正旧版三处**：①`:latest` 虽然实际存在（metadata-action 默认 flavor 附加），但官方 README 与安装文档一律**不带 tag** 或带明确版本号 —— 照抄社区写法时建议写 `tabbyml/tabby` 或 `tabbyml/tabby:<版本号>`；②`tabbyml/tabby:cuda` 与 `tabbyml/tabby:rocm` **都不是真实 tag**，默认镜像本身就是 CUDA 构建，ROCm 只能自构建（见第八章同题）；③`--gpus all` 是必需项而非可选优化，因为镜像里跑的是 CUDA 二进制。
 
-### CUDA 部署（官方推荐路径）
+#### CUDA 部署（官方推荐路径）
 
 ```bash
 # 前置：安装 NVIDIA Container Toolkit
@@ -157,8 +183,7 @@ curl http://localhost:8080/v1/health
 ```
 
 SELinux 环境下官方文档建议给卷挂载加 `:Z`（`website/docs/quick-start/installation/docker.mdx` 里的 Collapse 段落）：`-v $HOME/.tabby:/data:Z`。
-
-### ROCm 部署（需自行构建）
+#### ROCm 部署（需自行构建）
 
 ```bash
 git clone --recurse-submodules https://github.com/TabbyML/tabby
@@ -174,7 +199,7 @@ docker run -d \
     serve --model StarCoder-1B --device rocm
 ```
 
-### CPU / Apple 硅（不走 Docker）
+#### CPU / Apple 硅（不走 Docker）
 
 CPU 与 Metal 场景请用**二进制**方式安装，官方镜像不提供 CPU 构建：
 
@@ -189,7 +214,7 @@ cargo run serve --model TabbyML/StarCoder-1B
 
 > `website/docs/quick-start/installation/apple.md` 明确说明：M1/M2 的算力「likely to be sufficient only for individual usage」，团队共享实例建议改用 CUDA/ROCm 的 Docker 托管。
 
-### docker-compose（生产环境推荐）
+#### docker-compose（生产环境推荐）
 
 ```yaml
 # docker-compose.yml —— 结构对齐官方 website/docs/quick-start/installation/docker-compose.mdx
@@ -218,10 +243,9 @@ docker compose up -d
 ```
 
 > 官方 compose 模板用 `restart: always` + `count: 1`（单卡），**不是** `unless-stopped` + `named volume`。若改成 named volume（`tabby-data:/data`），注意镜像里 `TABBY_ROOT=/data` 是硬编码的，挂载目标路径不能改。
+### 1.5 Quick Install (源码构建)
 
-## 1.5 Quick Install (源码构建)
-
-### 前置条件（照抄 `CONTRIBUTING.md`）
+#### 前置条件（照抄 `CONTRIBUTING.md`）
 
 ```bash
 git clone --recurse-submodules https://github.com/TabbyML/tabby
@@ -239,7 +263,7 @@ choco install protoc                          # Windows 11 + Chocolatey
 
 > **纠正**：旧版列的 `graphviz`、`sqlite3`、`pnpm`/Node 20 都**不在** `CONTRIBUTING.md` 的前置清单里。SQLite 是 `ee/tabby-db` 通过 sqlx 编译期/运行期自带的，不需要装系统 sqlite3；`pnpm` 只在改 `ee/tabby-ui` 前端时才需要（见第十一章）。部分测试还需要 mailpit SMTP server。
 
-### 构建 —— 注意 default features 里已经含 EE
+#### 构建 —— 注意 default features 里已经含 EE
 
 `crates/tabby/Cargo.toml` · `[features]` 实测：
 
@@ -263,7 +287,7 @@ prod    = ["ee", "tabby-webserver/prod"]
 
 > **纠正**：旧版把 `cargo build --release --features ee` 写成「包含企业版」的额外动作 —— 实际上 `ee` 已在 `default` 里，加不加都一样；反过来，**想「不含企业版」必须显式 `--no-default-features`**。另外 CUDA 镜像用的是 `--no-default-features --features cuda,prod`，`prod` 与 `ee` 的差异见第十一章。
 
-### 下载模型 + 启动
+#### 下载模型 + 启动
 
 `tabby` 只有两个子命令：`serve`、`download`（`crates/tabby/src/main.rs` · `enum Commands` `+0`）。
 
@@ -291,8 +315,7 @@ cargo run download --model TabbyML/StarCoder-1B
 | `--device` | `cpu` | `cpu`/`cuda`/`rocm`/`metal`/`vulkan` |
 | `--chat-device` | 同 `--device` | `requires("chat_model")` —— 不配 `--chat-model` 时传它会直接被 clap 拒绝 |
 | `--parallelism` | `1` | 显存敏感，见 §1.3 |
-
-## 1.6 First Login & Registration
+### 1.6 First Login & Registration
 
 首次启动后访问 `http://localhost:8080`（EE 构建）：
 
@@ -307,8 +330,7 @@ cargo run download --model TabbyML/StarCoder-1B
 
 > **纠正**：旧版「首页显示 Register 页面（仅首次，此后关闭注册入口）」不准确。注册入口**没有被关闭**，而是从「谁都能注册」变成「要么有匹配邮箱的邀请码，要么满足 SMTP + 白名单域名的自助条件」。
 > 密码存储：Argon2（`ee/tabby-webserver/src/service/auth.rs` · `password_hash` `+0`，随机 salt）。
-
-## 1.7 Connect Your IDE
+### 1.7 Connect Your IDE
 
 所有客户端共享同一个 TypeScript agent 内核 `clients/tabby-agent/`，客户端配置统一落在 **`~/.tabby-client/agent/config.toml`**（注意与**服务端**的 `~/.tabby/` 是两个不同目录）：
 
@@ -318,7 +340,7 @@ endpoint = "http://localhost:8080"
 token = "your-auth-token"        # EE 下必填：Admin → 用户页生成 Personal Token
 ```
 
-### VS Code / VS Insiders
+#### VS Code / VS Insiders
 
 | 渠道 | 标识 |
 |------|------|
@@ -328,13 +350,13 @@ token = "your-auth-token"        # EE 下必填：Admin → 用户页生成 Pers
 
 装好后手动填 endpoint + token（EE 需要 token 才能过 §5.1.2 的鉴权）。
 
-### IntelliJ Platform（IDEA / PyCharm / GoLand / Android Studio …）
+#### IntelliJ Platform（IDEA / PyCharm / GoLand / Android Studio …）
 
 - JetBrains Marketplace：插件 id **22379**（`https://plugins.jetbrains.com/plugin/22379-tabby`）
 - 兼容性：**build 2023.1 或更新**的任意 IntelliJ Platform IDE（`clients/intellij/README.md`）
 - 装完点状态栏的 Tabby 图标 → `Open Settings...` 填 server endpoint
 
-### Vim / Neovim
+#### Vim / Neovim
 
 发布用仓库名是 **`TabbyML/vim-tabby`**（主仓库源码在 `clients/vim/`）。前置要求：LSP client（Neovim 内置 + `nvim-lspconfig`）**且** Neovim 或 Vim 9.0+ 带 `+textprop`（ghost text 渲染依赖它）。
 
@@ -357,11 +379,10 @@ require("lazy").setup({
 
 > **纠正**：旧版写的 `Plug 'TabbyML/tabby-vim'` 仓库名不存在（真实是 `vim-tabby`，不是 `tabby-vim`）；「手动配置 LSP client 指向 Tabby LSP endpoint」也不准确 —— vim-tabby 自己在本地用 `npx tabby-agent --stdio` 起 agent，再由 agent 去连 HTTP 服务端，**不存在**「编辑器直连 server 的 LSP endpoint」。
 
-### Eclipse
+#### Eclipse
 
 `clients/eclipse/` 存在且源码完整，但 README 第一行写明 **「This repository is currently undergoing extensive development」**，没有 Marketplace 发布物，只能按 README 用 PDE 自行 import `plugin` + `feature` 两个目录、`pnpm turbo build` 后 `Launch an Eclipse application`，或导出 deployable feature ZIP 再 `Help → Install New Software...`。**当前不建议把它当生产客户端**。
-
-## 1.8 Verify Installation
+### 1.8 Verify Installation
 
 ```bash
 # Health check —— 返回的是「配置快照」，不是实时状态机
@@ -449,8 +470,7 @@ open http://localhost:8080/swagger-ui
 ```
 
 > **纠正**：旧版在验证清单里写了 `POST /v1/events` 用 `type: "completion_time"` —— 合法值只有 `view` / `select` / `dismiss`（`crates/tabby-common/src/api/event.rs` · `LogEventRequest` `+0`）。`/docs` 也不是文档入口，真实路径是 `/swagger-ui` + `/api-docs/openapi.json`。
-
-## 1.9 Configuration Quick Reference
+### 1.9 Configuration Quick Reference
 
 编辑服务端配置 `~/.tabby/config.toml`（路径由 `crates/tabby-common/src/path.rs` · `tabby_root` `+0` 派生，`TABBY_ROOT` 环境变量可覆盖）：
 
@@ -501,7 +521,25 @@ max_decoding_tokens = 64     # 最大生成 token 数
 
 > `kind` 的合法值、各段的完整默认值与约束以 **第十二章：配置参考手册** 为准；本文只给最小可用骨架。
 
-## 1.10 Next Steps
+### 1.10 生产部署流程图
+
+```mermaid
+flowchart TB
+    A["选定部署形态"] --> B{"GPU 类型?"}
+    B -->|"NVIDIA"| C["Docker: tabbyml/tabby<br/>--gpus all, -v ~/.tabby:/data"]
+    B -->|"AMD ROCm"| D["自行 build: docker build -f docker/Dockerfile.rocm"]
+    B -->|"无 GPU / Apple 硅"| E["Homebrew 或源码构建<br/>brew install tabbyml/tabby/tabby"]
+    C --> F["tabby serve --model X --chat-model Y --device Z"]
+    D --> F
+    E --> F
+    F --> G["首次访问 http://localhost:8080"]
+    G --> H["注册第一个用户 = admin"]
+    H --> I["Admin 配模型 / 生成 token"]
+    I --> J["IDE 装插件 + 填 endpoint/token"]
+    J --> K["编辑器里出现行内补全 + Chat"]
+```
+
+### 1.11 下一步
 
 | 你接下来想... | 跳转章节 |
 |-------------|---------|
@@ -516,7 +554,65 @@ max_decoding_tokens = 64     # 最大生成 token 数
 
 ---
 
-## 本篇纠正清单（相对旧版）
+## 2. 开发视角：当前代码怎样实现
+
+### 2.1 实现地图：安装与配置链路
+
+| 概念 | 源码落点 |
+|---|---|
+| CLI 子命令 | `crates/tabby/src/main.rs` · `enum Commands` `+0` |
+| serve 参数 | `crates/tabby/src/serve.rs` · `struct ServeArgs` `+0` |
+| serve 主流程 | `crates/tabby/src/serve.rs` · `main` `+0` |
+| 模型加载 | `crates/tabby/src/serve.rs` · `load_model` `+0` |
+| 路由装配 | `crates/tabby/src/serve.rs` · `api_router` `+0` |
+| 健康检查结构 | `crates/tabby/src/services/health.rs` · `struct HealthState` `+0` |
+| 路径解析 | `crates/tabby-common/src/path.rs` · `tabby_root` `+0` |
+| 模型注册表 | `crates/tabby-common/src/registry.rs` · `get_model_info` `+0` |
+| 管理员初始化判据 | `ee/tabby-webserver/src/service/auth.rs` · `is_admin_initialized` `+0` |
+| 邀请码校验 | `ee/tabby-webserver/src/service/auth.rs` · `check_invitation` `+0` |
+| 自助注册开关 | `ee/tabby-webserver/src/service/auth.rs` · `allow_self_signup` `+0` |
+| Agent LSP 服务 | `clients/tabby-agent/src/server.ts` · `Server` `+0` |
+| 客户端 API 调用 | `clients/tabby-agent/src/http/tabbyApiClient.ts` · `TabbyApiClient` `+0` |
+
+### 2.2 配置加载链路
+
+```mermaid
+flowchart TB
+    A["TABBY_ROOT 环境变量"] -->|"默认为 ~/.tabby"| B["tabby_root()"]
+    B --> C["config_file() = tabby_root/config.toml"]
+    C --> D["serdeconv::from_toml_file"]
+    D --> E["Config 结构"]
+    E --> F["merge_args(): CLI 覆盖配置文件"]
+    F --> G["load_model(): 按 ModelConfig 变体装配"]
+```
+
+> 关键：CLI 参数在 `merge_args()` 里**覆盖**配置文件值。所以「配置文件写了 `parallelism = 4`，但命令行走 `--parallelism`（默认 1）」时实际生效的是 1 —— 这也是 §1.3 里两个不同默认值的来源。
+
+---
+
+## 3. 验证、缺口与后续修改
+
+### 3.1 代码回核与生产实测记录
+
+| 结论 | 核验方式 | 结果 |
+|---|---|---|
+| 只有 CUDA 镜像 | 读 `.github/workflows/docker.yml` `strategy.matrix` | ✅ `device-type: [cuda]` |
+| 镜像含 EE | 读同一 workflow 的 build 命令 | ✅ `--features cuda,prod` |
+| `ee` 在 default | 读 `crates/tabby/Cargo.toml` `[features]` | ✅ `default = ["ee", "llama-cpp-server/binary"]` |
+| 无 `metal` feature | 读 `crates/tabby/Cargo.toml` `[features]` | ✅ 只有 cuda/rocm/vulkan |
+| 两个子命令 | 读 `crates/tabby/src/main.rs` · `enum Commands` | ✅ serve / download |
+| `HealthState` 无 `state` 字段 | 读 `crates/tabby/src/services/health.rs` · `struct HealthState` | ✅ |
+| `is_admin_initialized` 判据 | 读 `ee/tabby-webserver/src/service/auth.rs` | ✅ `list_admin_users()` 非空 |
+| `Segments` 无 `cursor_position` | 读 `crates/tabby-common/src/api/completion.rs` | ✅ |
+
+### 3.2 已知缺口与待验证事项
+
+- [ ] 各量化档位的真实 GGUF 体积与推荐显存：仓库内无权威清单，需查 HuggingFace 模型仓库。
+- [ ] Apple 硅 Homebrew 构建的 Metal 实际吞吐：`website/docs/quick-start/installation/apple.md` 自己写明「likely to be sufficient only for individual usage」，未做团队共享实测。
+- [ ] Eclipse 客户端的生产可用性：README 首行标注「undergoing extensive development」，无发布物。
+
+### 3.3 本篇纠正清单（相对旧版）
+
 
 | # | 旧版断言 | 实测结论 |
 |---|---------|---------|
@@ -535,5 +631,3 @@ max_decoding_tokens = 64     # 最大生成 token 数
 | 13 | `/metrics` 可给业务指标、文档入口是 `/docs` | 只有 `axum_http_*` 四个 HTTP 指标；文档入口是 `/swagger-ui` |
 | 14 | 事件类型含 `completion_time` | 只有 `view` / `select` / `dismiss` |
 | 15 | 硬件最低配置表、量化档位体积表 | 仓库内无此数据，已改为「可证实项 + 调优杠杆」，不再给编造数字 |
-
-

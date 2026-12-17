@@ -1,82 +1,165 @@
 # 专题：一次对话从输入到输出的完整生命周期
 
 > 主题：用户在 IDE 或 Web UI 发送一条对话消息后，Tabby 如何从"接收请求"走到"流式输出答案"，中间经历了哪些服务、检索、鉴权和持久化。
-> **代码基准**：`adrian@3424897`（2026-12-13 复核；相对上一版无对话链路改动，本轮仅把若干歧义短路径展开为全路径）。所有文件路径均相对仓库根目录。
+> **代码基准**：`adrian@7d7bf73`（2026-12-16 复核；本轮把「一图总览」重画为 mermaid，并补齐生产视角与验证两章）。所有文件路径均相对仓库根目录。
 > 双视角：开源版（OpenAI 兼容 `/v1/chat/completions` 直通推理）与**企业版 Answer Engine**（`/graphql` RAG 编排）是两条不同的链路，本文先总结再分层，先讲生产实际效果，再讲开发调用图。
 
 ---
 
-## 一、一图总览
+## 0. 结论速览
+
+Tabby 里「一次对话」有**两条完全独立的链路**，共享同一个推理抽象 `ChatCompletionStream`，但上层编排天差地别。
+
+| # | 结论 | 说明 |
+|---|---|---|
+| 1 | **开源版是无状态直通推理** | `/v1/chat/completions` 收到即转发给 chat 模型，流式 chunk 原样吐回；不鉴权强校验、不落库、不检索 |
+| 2 | **企业版是有状态 RAG 编排** | `/graphql` 的 Thread 功能：先落库 → 权限过滤 → 检索代码/文档 → 拼 prompt → 边生成边持久化 → WebSocket 推送 |
+| 3 | **两条链路共享 `ChatCompletionStream`** | `chat()` / `chat_stream()` 两方法；`chat_stream` 返回 `Result<Stream, OpenAIError>`，**必须解包** |
+| 4 | **企业版检索是「LLM 决定要不要检索」** | 先问一次模型「SNIPPET / FILE_LIST」，再按需检索；不是无条件检索 |
+| 5 | **检索失败静默降级** | `CodeSearchError::NotReady` / `DocSearchError::NotReady` 只打 debug 返回空 vec，不报错 |
+| 6 | **assistant attachment 回填下一轮 user prompt** | 检索结果挂在 assistant 消息上，但下一轮作为上下文喂给模型——多轮「检索记忆」的实现 |
+| 7 | **历史消息必须严格交替** | 强校验 user/assistant 成对，否则 `bail!("User message must be followed by assistant message")` |
+| 8 | **`presence_penalty` 默认 0.5** | 企业版 Answer Engine 用于抑制重复，可配置 |
+| 9 | **`answer` 服务是 Option** | chat 模型未配置时 `answer` 为 `None`，**所有** `create_run` 直接 bail |
+| 10 | **`"Stream ended"` 是正常结束信号** | `OpenAIError::StreamError("Stream ended")` 要 `break`，不能当错误上报 |
+
+**适用范围**：开源版 `tabby serve` 的 chat 端点、企业版 `tabby-webserver` 的 Thread/Page 对话。
+**不做什么**：不做对话的跨实例同步、不做向量库外置（embedding 走 tantivy + 本地向量）、不做流式中断恢复（客户端断开即丢）、不做对话内容的加密存储。
+
+---
+
+## 1. 生产视角：实际怎么用、会得到什么
+
+### 1.1 两个真实入口
+
+| 你想干什么 | 用哪条链路 | 怎么调 |
+|---|---|---|
+| IDE 插件里按 Tab / 在插件 Chat 面板问一句 | **开源版直通** | `POST /v1/chat/completions`（OpenAI 兼容协议） |
+| Web UI 里开一个 Thread、多轮追问、要引用代码库 | **企业版 Answer Engine** | GraphQL `createThreadAndRun` / `createThreadRun` |
+
+### 1.2 开源版：一条命令就能看到流式输出
+
+```bash
+# 前提：已配置 model.chat，且本地/远程 chat 模型可达
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"","messages":[{"role":"user","content":"用一句话说明 Rust 的 ownership"}],"stream":true}'
+```
+
+你会看到一连串 `data:` 行，最后一行是 `data: [DONE]`。**没有**鉴权头要求（`MaybeUser`，匿名也放行），**没有**任何落库——关掉终端就什么都不剩。
+
+**前置条件**：`config.toml` 里必须有 `model.chat`，否则该端点直接返回 **405**（`When chat model is not specified, chat_completion endpoint will be disabled.`）。请求体不合 schema 返回 **422**；推理出错返回 **500**。
+
+### 1.3 企业版：一次 Thread 运行
+
+```graphql
+mutation {
+  createThreadAndRun(input: { thread: { userMessage: { content: "这个项目怎么跑起来？" } } }) {
+    __typename
+    ... on ThreadCreated { id }
+    ... on ThreadAssistantMessageContentDelta { delta }
+    ... on ThreadAssistantMessageCompleted { id }
+  }
+}
+```
+
+两个 mutation 的差异只有入参：
+
+| Mutation | 用途 | 入参 |
+|---|---|---|
+| `createThreadAndRun(input: CreateThreadAndRunInput!)` | 新建线程并立即生成第一轮回答 | `thread` + `user_message` |
+| `createThreadRun(input: CreateThreadRunInput!)` | 在已有线程上追加消息继续对话 | `thread_id` + `additional_user_message` |
+
+两者都返回 `ThreadRunStream`，通过 GraphQL Subscription（WebSocket `/subscriptions`）推送。
+
+### 1.4 用户会看到什么（企业版事件序列）
+
+一次带代码库的对话，客户端按这个顺序收到事件：
 
 ```
-┌────────────┐
-│  IDE / Web │  用户敲回车
-└─────┬──────┘
-      │  HTTP 请求
-      ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                        Axum HTTP Server                          │
-│  (crates/tabby/src/routes/chat.rs   ← 开源版)                    │
-│  (ee/tabby-webserver/src/routes/mod.rs  ← 企业版 /graphql)       │
-└─────┬──────────────────────────────────────────────┬────────────┘
-      │                                              │
-      │ 开源直通路径                                  │ 企业版 Answer Engine
-      ▼                                              ▼
-┌──────────────┐                        ┌────────────────────────┐
-│ ChatState    │                        │ auth 中间件 / 鉴权     │
-│ (chat 服务)  │                        │ UserRateLimiter 限流   │
-└──────┬───────┘                        └───────────┬────────────┘
-       │                                            │
-       │                                            ▼
-       │                            ┌──────────────────────────┐
-       │                            │ ThreadServiceImpl        │
-       │                            │  create_run()            │
-       │                            │  ① 写入 user message     │
-       │                            │  ② 占位 assistant 消息   │
-       │                            │  ③ 调 AnswerService      │
-       │                            └───────────┬──────────────┘
-       │                                        │
-       │                                        ▼
-       │                            ┌──────────────────────────┐
-       │                            │ AnswerService.answer()   │
-       │                            │  - decide_need_codebase  │
-       │                            │  - RetrievalService      │
-       │                            │    (code / doc / serper) │
-       │                            │  - build_user_prompt     │
-       │                            │  - chat.chat_stream()    │
-       │                            └───────────┬──────────────┘
-       │                                        │
-       │                                        ▼
-       │                            ┌──────────────────────────┐
-       │                            │ ChatCompletionStream     │
-       │                            │ (llama.cpp / Ollama /    │
-       │                            │  OpenAI 兼容端点)         │
-       │                            └───────────┬──────────────┘
-       │                                        │
-       │                                        ▼
-       │                            ┌──────────────────────────┐
-       │                            │ SSE 流式 chunk 循环      │
-       │                            │  yield ThreadRunItem     │
-       │                            │  + 持久化到 DB            │
-       │                            └───────────┬──────────────┘
-       │                                        │
-       ▼                                        ▼
-┌─────────────────────────────────────────────────────────────────┐
-│              SSE / GraphQL Subscription → 客户端                  │
-└─────────────────────────────────────────────────────────────────┘
+ThreadCreated
+ThreadUserMessageCompleted
+ThreadAssistantMessageReadingCode { snippet, file_list }   ← 模型自己判断要不要检索
+ThreadAssistantMessageAttachmentsCodeFileList               ← 可选：最多 300 个文件路径
+ThreadAssistantMessageAttachmentsCode                      ← 可选：代码片段 + citation
+ThreadAssistantMessageReadingDoc                           ← 若指定了 doc_query
+ThreadAssistantMessageAttachmentsDoc                       ← 文档片段
+ThreadRelevantQuestions                                    ← 若开了 generate_relevant_questions
+ThreadAssistantMessageContentDelta { delta } × N           ← 逐 token
+ThreadAssistantMessageCompleted                            ← 结束（可带 debug_data）
+```
+
+**注意**：`ReadingCode` 里的 `snippet` / `file_list` 是**模型判断出来的**，不是配置项。模型说不要就不检索，看起来像「检索坏了」其实模型决定跳过了。
+
+### 1.5 两条链路的生产流程图
+
+```mermaid
+flowchart TB
+    U["用户敲回车"] --> P{"想拿代码库上下文？"}
+
+    P -->|"IDE 插件：不需要"| O1["POST /v1/chat/completions<br/>SSE 流式"]
+    P -->|"Web UI / Thread：需要"| E1["GraphQL createThreadAndRun"]
+
+    O1 --> O2["ChatCompletionStream<br/>chat_stream()"]
+    O2 --> R1["逐 token 返回<br/>不落库、不鉴权强校验"]
+
+    E1 --> E2["① 落 user message 到 DB<br/>② 建占位 assistant message"]
+    E2 --> E3["③ 权限过滤 ContextInfoHelper"]
+    E3 --> E4["④ 让模型决定要不要检索<br/>SNIPPET / FILE_LIST"]
+    E4 --> E5["⑤ 检索代码 + 文档<br/>NotReady 时静默降级"]
+    E5 --> E6["⑥ build_user_prompt<br/>注入 [[citation:N]]"]
+    E6 --> E7["⑦ chat_stream() 边生成边写 DB"]
+    E7 --> R2["GraphQL Subscription 推送<br/>逐 token + 引用来源"]
+
+    O2 -.共享.-> E7
+```
+
+---
+
+## 2. 开发视角：当前代码怎样实现
+
+### 2.0 一图总览
+
+
+```mermaid
+flowchart TB
+    U["用户敲回车<br/>IDE / Web UI"] --> A["Axum HTTP Server"]
+
+    A -->|"OSS: POST /v1/chat/completions"| O1["ChatState<br/>（chat 服务）"]
+    A -->|"EE: POST /graphql"| E1["鉴权中间件<br/>JWT + UserRateLimiter"]
+
+    O1 --> O2["ChatCompletionStream::chat_stream()"]
+    O2 --> M["模型后端<br/>llama.cpp / Ollama / OpenAI 兼容"]
+
+    E1 --> E2["ThreadServiceImpl.create_run()"]
+    E2 --> E2a["① 写入 user message"]
+    E2 --> E2b["② 占位 assistant 消息"]
+    E2 --> E2c["③ 调 AnswerService.answer()"]
+    E2c --> E3["AnswerService.answer()"]
+    E3 --> E3a["decide_need_codebase_context()"]
+    E3 --> E3b["RetrievalService<br/>code / doc / serper"]
+    E3 --> E3c["build_user_prompt()<br/>注入 citation"]
+    E3 --> E3d["chat.chat_stream()"]
+
+    E3d --> M
+    O2 --> S1["SSE 流式 chunk"]
+    E3d --> S2["SSE chunk 循环<br/>yield ThreadRunItem<br/>边生成边写 DB"]
+
+    S1 --> C1["客户端<br/>（IDE 插件）"]
+    S2 --> C2["客户端<br/>（GraphQL Subscription / WebSocket）"]
 ```
 
 **结论先行**：开源版与 IDE 插件用的是**无状态直通推理**——请求进来直接丢给 chat 模型，流式 chunk 原样吐回。企业版 Answer Engine 是**有状态 RAG 编排**——先把消息落库、再检索代码/文档、再拼 prompt、再调模型、再边生成边持久化、最后通过 GraphQL Subscription 推给客户端。两条链路共享同一个 `ChatCompletionStream` 抽象，但上层编排完全不同。
 
 ---
 
-## 二、开源版：无状态直通推理路径
+### 2.1 开源版：无状态直通推理路径
 
 适用于 IDE 插件的 Tab completion / Chat（走 OpenAI 兼容协议），无会话持久化、无检索增强。
 
-### 2.1 入口 Handler
+#### 2.1.1 入口 Handler
 
-**文件**：`crates/tabby/src/routes/chat.rs:38-86`
+**文件**：`crates/tabby/src/routes/chat.rs` · `struct ChatState` `+0`
 
 ```rust
 #[utoipa::path(
@@ -108,9 +191,9 @@ pub async fn chat_completions(
 
 > 关键点：开源版**不做** RAG 检索、**不做**消息落库、**不区分**用户。它是纯代理转发。
 
-### 2.2 ChatState 与 ChatCompletionStream 抽象
+#### 2.1.2 ChatState 与 ChatCompletionStream 抽象
 
-**文件**：`crates/tabby/src/serve.rs:117-233`（构造）+ `crates/tabby-inference/src/chat.rs:12-146`（抽象）
+**文件**：`crates/tabby/src/serve.rs` · `main` `+0`（构造）+ `crates/tabby-inference/src/chat.rs` · `trait ChatCompletionStream` `+0`（抽象）
 
 ```rust
 pub struct ChatState {
@@ -119,7 +202,7 @@ pub struct ChatState {
 }
 ```
 
-`ChatCompletionStream` trait 定义在 `crates/tabby-inference/src/chat.rs:12-23`：
+`ChatCompletionStream` trait 定义在 `crates/tabby-inference/src/chat.rs` · `trait ChatCompletionStream` `+0`：
 
 ```rust
 #[async_trait]
@@ -138,7 +221,7 @@ pub trait ChatCompletionStream: Sync + Send {
 
 > `chat_stream` 返回的是 `Result<ChatCompletionResponseStream, OpenAIError>`，需要调用方解包 `Ok(s)` 拿到流（见下文 answer 步骤⑦）。
 
-两种实现路径由 `ExtendedOpenAIConfig::kind` 决定（`crates/tabby-inference/src/chat.rs:30-146`）：
+两种实现路径由 `ExtendedOpenAIConfig::kind` 决定（`crates/tabby-inference/src/chat.rs` · `struct ExtendedOpenAIConfig` `+4`）：
 
 | kind | 后端 | 特殊处理 |
 |------|------|---------|
@@ -146,23 +229,23 @@ pub trait ChatCompletionStream: Sync + Send {
 | `openai/chat` | OpenAI / Ollama / vLLM | o1/o3-mini 清空 presence/frequency penalty |
 | `mistral/chat` | Mistral API | 清空 presence_penalty / user / stream_options |
 
-构造工厂：`crates/http-api-bindings/src/chat/mod.rs:10-54`，最后包一层 `rate_limit::new_chat(engine, rate_limit.request_per_minute)`。
+构造工厂：`crates/http-api-bindings/src/chat/mod.rs` · `create` `+0`，最后包一层 `rate_limit::new_chat(engine, rate_limit.request_per_minute)`。
 
-### 2.3 模型从哪来
+#### 2.1.3 模型从哪来
 
-**文件**：`crates/tabby/src/serve.rs:405-426 merge_args()`
+**文件**：`crates/tabby/src/serve.rs` · `merge_args` `+0` merge_args()
 
 优先级：**CLI 参数 > config.toml > Admin UI**。`--model` 覆盖 `model.completion`，`--chat-model` 覆盖 `model.chat`（覆盖时打 warn）。GGUF 文件在启动时由 `load_model()` 下载到 `~/.tabby/models/<registry>/<name>/`。
 
 ---
 
-## 三、企业版：Answer Engine RAG 编排路径
+### 2.2 企业版：Answer Engine RAG 编排路径
 
 适用于 Web UI / 企业版 IDE 的 Thread（对话线程）功能，带持久化、检索增强、权限控制。
 
-### 3.1 请求入口：GraphQL Mutation
+#### 2.2.1 请求入口：GraphQL Mutation
 
-**文件**：`ee/tabby-schema/src/schema/mod.rs:1860-1910`
+**文件**：`ee/tabby-schema/src/schema/mod.rs` · `impl Subscription` · `create_thread_and_run` `+0`
 
 ```graphql
 mutation {
@@ -184,9 +267,9 @@ mutation {
 
 两者都返回 `ThreadRunStream`，通过 GraphQL Subscription 推流。
 
-### 3.2 鉴权与限流中间件
+#### 2.2.2 鉴权与限流中间件
 
-**文件**：`ee/tabby-webserver/src/service/mod.rs:111-234`
+**文件**：`ee/tabby-webserver/src/service/mod.rs` · `impl ServerContext` · `new` `+0`
 
 ```
 请求 → authorize_request(uri, headers)
@@ -198,7 +281,7 @@ mutation {
       → Context { claims, locator }
 ```
 
-**文件**：`ee/tabby-webserver/src/routes/mod.rs:35-122`
+**文件**：`ee/tabby-webserver/src/routes/mod.rs` · `create` `+0`
 
 ```rust
 // /graphql 路由装配
@@ -210,9 +293,9 @@ routing::post(graphql::<Arc<Schema>, Arc<dyn ServiceLocator>>).with_state(ctx.cl
 
 `distributed_tabby_layer` 包在 `/v1/*` 和 `/v1beta/*` 路由前面，`require_login_middleware` 校验 JWT。
 
-### 3.3 ThreadService：消息持久化与流编排
+#### 2.2.3 ThreadService：消息持久化与流编排
 
-**文件**：`ee/tabby-webserver/src/service/thread.rs:156-268 ThreadServiceImpl::create_run()`
+**文件**：`ee/tabby-webserver/src/service/thread.rs` · `impl ThreadService` · `create_run` `+0` ThreadServiceImpl::create_run()
 
 ```rust
 async fn create_run(
@@ -245,9 +328,9 @@ async fn create_run(
 
 > **关键设计**：持久化与 SSE 下发**同步进行**，不是等生成完再写库。这保证了断流后也能恢复已生成内容。
 
-### 3.4 AnswerService：RAG 核心编排
+#### 2.2.4 AnswerService：RAG 核心编排
 
-**文件**：`ee/tabby-webserver/src/service/answer.rs:39-265 AnswerService::answer()`
+**文件**：`ee/tabby-webserver/src/service/answer.rs` · `struct AnswerService` `+0` AnswerService::answer()
 
 ```rust
 pub async fn answer(
@@ -318,7 +401,7 @@ if let Some(code_query) = options.code_query.as_ref() {
 }
 ```
 
-**`pipeline_decide_need_codebase_context`**（`ee/tabby-webserver/src/service/answer/prompt_tools.rs:35-66`）：
+**`pipeline_decide_need_codebase_context`**（`ee/tabby-webserver/src/service/answer/prompt_tools.rs` · `pipeline_decide_need_codebase_context` `+0`）：
 
 调用一次 LLM 分类，prompt 是：
 
@@ -337,7 +420,7 @@ Here's a few examples:
 
 返回 `ThreadAssistantMessageReadingCode { snippet: bool, file_list: bool }`。
 
-**`collect_relevant_code`**（`ee/tabby-webserver/src/service/retrieval.rs:127-162`）：
+**`collect_relevant_code`**（`ee/tabby-webserver/src/service/retrieval.rs` · `impl RetrievalService` · `collect_relevant_code` `+0`）：
 
 ```rust
 let query = CodeSearchQuery::new(
@@ -367,7 +450,7 @@ if let Some(doc_query) = options.doc_query.as_ref() {
 }
 ```
 
-**`collect_relevant_docs`**（`ee/tabby-webserver/src/service/retrieval.rs:164-200`）：
+**`collect_relevant_docs`**（`ee/tabby-webserver/src/service/retrieval.rs` · `impl RetrievalService` · `collect_relevant_docs` `+0`）：
 
 1. 过滤 `doc_query.source_ids`，只保留 `helper.can_access_source_id(x)` 为 true 的
 2. `rewrite_tag` 改写内容里的 `[[source:xxx]]` 标签
@@ -398,7 +481,7 @@ if options.generate_relevant_questions {
 }
 ```
 
-Prompt 模板（`ee/tabby-webserver/src/service/answer/prompt_tools.rs:11-32`）：
+Prompt 模板（`ee/tabby-webserver/src/service/answer/prompt_tools.rs` · `pipeline_related_questions` `+0`）：
 
 ```
 You are a helpful assistant that helps the user to ask related questions...
@@ -411,7 +494,7 @@ Each related question should be no longer than 20 words.
 
 #### 步骤 ⑥ 拼 ChatCompletionRequest
 
-**文件**：`ee/tabby-webserver/src/service/utils/mod.rs:44-113`
+**文件**：`ee/tabby-webserver/src/service/utils/mod.rs` · `convert_messages_to_chat_completion_request` `+0`
 
 ```rust
 let prompt_messages = convert_messages_to_chat_completion_request(
@@ -437,13 +520,13 @@ let request = CreateChatCompletionRequestArgs::default()
     .expect("Failed to build chat completion request");
 ```
 
-**`convert_messages_to_chat_completion_request`**（`utils/mod.rs:44-99`）逻辑：
+**`convert_messages_to_chat_completion_request`**（`ee/tabby-webserver/src/service/utils/mod.rs` · `convert_messages_to_chat_completion_request` `+0`）逻辑：
 
 - 可选 system 消息在最前
 - 历史消息必须 user/assistant **严格交替**（`if i % 2 != 0` 时 bail）
 - 每对 (user, assistant) 中，assistant 的 attachment 会被**回填到 user 消息的 prompt** 里（这是关键——检索结果挂在 assistant 消息上，但下次对话时要作为上下文喂给模型）
 
-**`build_user_prompt`**（`utils/mod.rs:129-213`）—— 最核心的 prompt 构造：
+**`build_user_prompt`**（`ee/tabby-webserver/src/service/utils/mod.rs` · `build_user_prompt` `+0`）—— 最核心的 prompt 构造：
 
 无附件时直接返回用户原文。有附件时构造如下结构：
 
@@ -487,7 +570,7 @@ User question:
 
 #### 步骤 ⑦ 流式推理
 
-实际代码（`answer.rs:216-262`，已核对）：
+实际代码（`ee/tabby-webserver/src/service/answer.rs` · `impl AnswerService` · `answer` `+0`，已核对）：
 
 ```rust
 let s = match self.chat.chat_stream(request.clone()).await {
@@ -542,9 +625,9 @@ logger.log(Some(user.id.to_string()), Event::ChatCompletion {});
 - `OpenAIError::StreamError("Stream ended")` 是**正常结束信号**，`break` 退出循环，不当作错误。
 - `logger.log(...)` 在流被 yield 出去**之后**（`Ok(Box::pin(s))` 前）调用，即流建立即审计，不等生成完。
 
-### 3.5 服务装配全景
+#### 2.2.5 服务装配全景
 
-**文件**：`ee/tabby-webserver/src/webserver.rs:59-159 Webserver::attach()`
+**文件**：`ee/tabby-webserver/src/webserver.rs` · `impl Webserver` · `attach` `+0` Webserver::attach()
 
 启动时按序构造：
 
@@ -575,7 +658,11 @@ logger.log(Some(user.id.to_string()), Event::ChatCompletion {});
 
 ---
 
-## 四、两条链路对比
+---
+
+## 3. 验证、缺口与后续修改
+
+### 3.1 两条链路对比
 
 | 维度 | 开源版 `/v1/chat/completions` | 企业版 `/graphql` Answer Engine |
 |------|------------------------------|--------------------------------|
@@ -592,25 +679,25 @@ logger.log(Some(user.id.to_string()), Event::ChatCompletion {});
 
 ---
 
-## 五、关键文件清单
+### 3.2 关键文件清单
 
 | 文件 | 作用 |
 |------|------|
-| `crates/tabby/src/routes/chat.rs:38-86` | 开源版 chat handler |
-| `crates/tabby-inference/src/chat.rs:12-146` | `ChatCompletionStream` trait + OpenAI/Mistral 适配 |
-| `crates/tabby/src/serve.rs:117-233` | 服务启动与 ChatState 构造 |
-| `ee/tabby-schema/src/schema/mod.rs:1860-1910` | GraphQL mutation 入口 |
-| `ee/tabby-webserver/src/service/thread.rs:156-268` | Thread 编排 + 边生成边持久化 |
-| `ee/tabby-webserver/src/service/answer.rs:39-265` | Answer Engine RAG 编排核心 |
-| `ee/tabby-webserver/src/service/answer/prompt_tools.rs:11-66` | decide_need_codebase_context + related_questions pipeline |
-| `ee/tabby-webserver/src/service/retrieval.rs:40-200` | 代码/文档检索服务 |
-| `ee/tabby-webserver/src/service/utils/mod.rs:44-213` | convert_messages + build_user_prompt |
-| `ee/tabby-webserver/src/webserver.rs:59-159` | 服务装配 |
-| `ee/tabby-webserver/src/service/mod.rs:111-234` | ServerContext + 鉴权中间件 |
+| `crates/tabby/src/routes/chat.rs` · `struct ChatState` `+0` | 开源版 chat handler |
+| `crates/tabby-inference/src/chat.rs` · `trait ChatCompletionStream` `+0` | `ChatCompletionStream` trait + OpenAI/Mistral 适配 |
+| `crates/tabby/src/serve.rs` · `main` `+0` | 服务启动与 ChatState 构造 |
+| `ee/tabby-schema/src/schema/mod.rs` · `impl Subscription` · `create_thread_and_run` `+0` | GraphQL mutation 入口 |
+| `ee/tabby-webserver/src/service/thread.rs` · `impl ThreadService` · `create_run` `+0` | Thread 编排 + 边生成边持久化 |
+| `ee/tabby-webserver/src/service/answer.rs` · `struct AnswerService` `+0` | Answer Engine RAG 编排核心 |
+| `ee/tabby-webserver/src/service/answer/prompt_tools.rs` · `pipeline_related_questions` `+0` | decide_need_codebase_context + related_questions pipeline |
+| `ee/tabby-webserver/src/service/retrieval.rs` · `impl RetrievalService` · `new` `+0` | 代码/文档检索服务 |
+| `ee/tabby-webserver/src/service/utils/mod.rs` · `convert_messages_to_chat_completion_request` `+0` | convert_messages + build_user_prompt |
+| `ee/tabby-webserver/src/webserver.rs` · `impl Webserver` · `attach` `+0` | 服务装配 |
+| `ee/tabby-webserver/src/service/mod.rs` · `impl ServerContext` · `new` `+0` | ServerContext + 鉴权中间件 |
 
 ---
 
-## 六、边界与陷阱
+### 3.3 边界与陷阱
 
 1. **开源版无 RAG**：IDE 插件走 `/v1/chat/completions` 时拿不到代码库上下文，要 RAG 必须走企业版 `/graphql`。
 2. **`answer` 服务可选**：ThreadService 构造时 `answer: Option<Arc<AnswerService>>`，若 chat 模型未配置，`answer` 为 None，所有 `create_run` 都会 bail。
@@ -621,4 +708,27 @@ logger.log(Some(user.id.to_string()), Event::ChatCompletion {});
 
 ---
 
-**本文档基于当前工作区代码生成，所有路径与行号以 HEAD 为准。**
+### 3.4 代码回核记录
+
+| 结论 | 核验方式 | 结果 |
+|---|---|---|
+| 开源版无落库、无 RAG | 读 `crates/tabby/src/routes/chat.rs` · `impl ChatState` · `chat_completions` `+0` | ✅ 函数体只有 logger.log + chat_stream + SSE 包装 |
+| `chat_stream` 需解包 | 读 `crates/tabby-inference/src/chat.rs` · `trait ChatCompletionStream` `+0` | ✅ 返回 `Result<ChatCompletionResponseStream, OpenAIError>` |
+| `"Stream ended"` 是正常结束 | 读 `ee/tabby-webserver/src/service/answer.rs` · `impl AnswerService` · `answer` `+0` | ✅ `if content == "Stream ended" { break; }` |
+| 模型名来自 `options.model_name` 而非 `self.config` | 同上 | ✅ `options.model_name.as_deref().unwrap_or("")` |
+| 检索 `NotReady` 静默降级 | 读 `ee/tabby-webserver/src/service/retrieval.rs` · `impl RetrievalService` · `collect_relevant_code` `+0` | ✅ `.unwrap_or_default()` 吞掉错误 |
+| 历史消息强校验交替 | 读 `ee/tabby-webserver/src/service/utils/mod.rs` · `convert_messages_to_chat_completion_request` `+0` | ✅ `i % 2 != 0` 时 bail |
+| `answer` 为 Option | 读 `ee/tabby-webserver/src/service/thread.rs` · `impl ThreadService` · `create_run` `+0` | ✅ `let Some(answer) = self.answer.clone() else { bail!(...) }` |
+| 事件名 `ChatCompletion` 审计 | 读 `ee/tabby-webserver/src/service/answer.rs` · `impl AnswerService` · `answer` `+0` | ✅ `logger.log(Some(user.id.to_string()), Event::ChatCompletion {})` |
+
+### 3.5 已知缺口与后续修改
+
+- [ ] **无流式中断恢复**：客户端断开后已生成的内容仍写库，但没有断点续传接口，前端只能重发整轮。
+- [ ] **`answer` 为 None 时报错信息不友好**：`"Answer service is not available"` 不说明是「没配 chat 模型」，排障要反查配置。
+- [ ] **检索静默降级缺可观测性**：`NotReady` 只打 debug，生产默认级别下完全看不见。建议至少 warn 一次并打指标。
+- [ ] **开源版与 EE 版错误码不对齐**：开源版 405/422/500 是三档 HTTP 码，EE 版走 GraphQL 错误语义，排障手册得两套。
+
+---
+
+**本文档基于当前工作区代码（`adrian@7d7bf73`）生成，所有引用为「文件 · 符号 `+N`」记法。**
+

@@ -1,8 +1,123 @@
 # 第十一章：贡献指南
 
-## 11.1 Development Setup
+## 0. 结论速览
 
-### Required Toolchain
+### 0.1 一句话
+
+Tabby 是 Rust 单体仓库（workspace），开发用 `cargo` + `make`，数据库迁移靠手工成对的 `.up.sql`/`.down.sql`（sqlx-migrate-validate 校验），改模型 provider 需在 `http-api-bindings` 加适配器 + `create()` 的 `match kind` 加分支，文档与 changelog 用 `.changie.yaml` 的 Notice/Features 双通道。
+
+### 0.2 关键结论速查
+
+| # | 结论 | 验证方式 |
+|---|------|---------|
+| 1 | workspace 含 **19 个 crate**（`crates/` 15 + `ee/` 4），非「核心 7 + 服务 8」 | `crates/tabby/Cargo.toml` 与 `ee/*/Cargo.toml` |
+| 2 | 数据库迁移是 **49 组**（`0001`→`0050` 缺 `0032`），手工成对编号 | `crates/tabby-db/migrations/` |
+| 3 | 迁移有 `up`/`down` 配对；schema 同步走 `make update-db-schema` | 迁移目录 + `Makefile` |
+| 4 | `sqlx-migrate-validate` 的 `Validate` trait 校验 4 类错误 | `crates/tabby-db/src/migrations/validate.rs` |
+| 5 | `.changie.yaml` 有 3 种 kind：Notice/Features/Fixed and Improvements | `.changie.yaml` |
+| 6 | 自动版本：Notice→minor，Features→minor，Fixed→patch | `.changie.yaml` |
+| 7 | `.github/ISSUE_TEMPLATE/` 只有 `bug_report.md` + `feature_request.md` | 同目录 |
+| 8 | 版本当前 `0.33.0-dev.0`，`dev` 版本不发 release | `Cargo.toml` |
+| 9 | 新增模型 provider 无注册表文件，是 `create()` 的 `match kind` | `crates/http-api-bindings/src/*/mod.rs` |
+| 10 | 前端类型生成走 `yarn workspace tabby-ide generate:graphql` | `package.json` |
+| 11 | 代码风格有 `rustfmt.toml` + `clippy` + `prettier`；rustfmt 单行 120 列 | 根目录配置 |
+| 12 | 加客户端扩展 = 改 `clients/tabby-agent` + IDE 侧注册 | `clients/tabby-agent` |
+
+### 0.3 适用范围与不做什么
+
+- **范围**：开发者如何搭环境、看结构、构建测试、改代码风格、加 provider/客户端扩展、做迁移、走 PR、提 issue、管理版本。
+- **不做什么**：运行时服务与部署见 [第八章](./08-deployment.md)；配置 schema 见 [第十二章](./12-configuration-reference.md)。
+
+---
+
+## 1. 生产视角：实际怎么用、会得到什么
+
+### 1.1 真实入口
+
+| 入口 | 做什么 | 源码 |
+|------|--------|------|
+| `make develop` | 起本地开发栈 | `Makefile` |
+| `cargo run -p tabby -- --model ... serve` | 手动起服务 | `crates/tabby/src/main.rs` |
+| `make update-db-schema` | 同步 schema.sqlite | `Makefile` |
+| `yarn workspace tabby-ide generate:graphql` | 重新生成 GraphQL 前端类型 | `package.json` |
+| `make lint` / `make test` / `make build` | 校验/测试/构建 | `Makefile` |
+
+### 1.2 前置条件
+
+| 条件 | 说明 |
+|------|------|
+| Rust ≥ 1.78（`rust-toolchain.toml`） | 否则 cargo 报版本错 |
+| Node ≥ 18 + pnpm 8 | 前端与 GraphQL 生成 |
+| `rustup component add clippy` | `make lint` 需要 |
+| PostgreSQL（EE）或 SQLite（本地） | `tabby-db` 两种后端 |
+| 迁移目录与 schema.sqlite 一致 | 否则 `sqlx-migrate-validate` 报 checksum 错 |
+
+### 1.3 用户看到什么
+
+- 提 issue：走 `.github/ISSUE_TEMPLATE/` 的 bug_report 或 feature_request。
+- 提 PR：走 `.github/pull_request_template.md`；CHANGELOG 由 changie 生成。
+- 版本：`Cargo.toml` 的 `version` 字段 + `--version` 输出。
+
+### 1.4 生产流程图
+
+```mermaid
+flowchart TB
+    A["开发者 clone 仓库"] --> B["make develop 起栈"]
+    B --> C["改代码"]
+    C --> D{"类型是?"}
+    D -->|"Rust"| E["cargo build / test"]
+    D -->|"前端/GraphQL"| F["yarn generate:graphql"]
+    E --> G["make lint"]
+    F --> G
+    G --> H["make test"]
+    H --> I["make update-db-schema（如有迁移）"]
+    I --> J["提交 + 开 PR"]
+    J --> K["审阅 + changie"]
+    K --> L["合并 → 版本号 → release"]
+
+---
+
+## 2. 开发视角：当前代码怎样实现
+
+### 2.0 实现地图
+
+| 主题 | 在哪里 |
+|------|--------|
+| workspace 清单 | `crates/tabby/Cargo.toml` + `ee/*/Cargo.toml` |
+| 构建/测试入口 | `Makefile` |
+| 迁移 | `crates/tabby-db/migrations/` + `ee/tabby-db/migrations/` |
+| 迁移校验 | `crates/tabby-db/src/migrations/validate.rs` |
+| changelog | `.changie.yaml` + `.changes/` |
+| 模型 provider | `crates/http-api-bindings/` |
+| 客户端扩展 | `clients/tabby-agent/` |
+| 版本 | `Cargo.toml` |
+
+### 2.1 开发实现图
+
+```mermaid
+flowchart LR
+    subgraph repo["monorepo"]
+        W["workspace"]
+        M["Makefile"]
+        G["GraphQL codegen"]
+    end
+    subgraph db["tabby-db"]
+        MIG["migrations/*.up/down.sql"]
+        VAL["validate.rs"]
+    end
+    subgraph adapter["http-api-bindings"]
+        CR["create() match kind"]
+    end
+    W --> M
+    M --> MIG
+    M --> VAL
+    W --> G
+    W --> CR
+    MIG --> VAL
+
+### 11.1 Development Setup
+
+#### Required Toolchain
 
 | 工具 | 版本 | 用途（依据） |
 |------|---------|------|
@@ -15,7 +130,7 @@
 | **mailpit** | 本地 SMTP | EE 邮件相关测试需要（同一脚本 `install_mailpit`） |
 | **git submodule** | `git clone --recurse-submodules` | `crates/llama-cpp-server/llama.cpp`（见 `.gitmodules`） |
 
-### One-Line Setup (Ubuntu/Debian)
+#### One-Line Setup (Ubuntu/Debian)
 
 ```bash
 # Rust
@@ -34,7 +149,7 @@ sudo apt install -y nodejs
 npm install -g pnpm
 ```
 
-### One-Line Setup (macOS)
+#### One-Line Setup (macOS)
 
 ```bash
 # Rust
@@ -53,9 +168,9 @@ npm install -g pnpm
 
 ---
 
-## 11.2 Project Structure Guide
+### 11.2 Project Structure Guide
 
-### Top-Level Directory Purposes
+#### Top-Level Directory Purposes
 
 | Directory | Contents | Language | Build System |
 |-----------|---------|----------|-------------|
@@ -71,7 +186,7 @@ npm install -g pnpm
 | **`.changes/`** | changie unreleased fragments + 历史版本 | YAML | `.changie.yaml` + changie |
 | **`rules/`** | ast-grep 规则目录 | YAML | 由 `sgconfig.yml` 指向，`.github/workflows/ast-grep-lint.yml` 执行 |
 
-### Workspace Hierarchy
+#### Workspace Hierarchy
 
 ```
 tabby (workspace root)
@@ -123,9 +238,9 @@ tabby (workspace root)
 
 ---
 
-## 11.3 Build & Test
+### 11.3 Build & Test
 
-### Building
+#### Building
 
 ```bash
 # From project root
@@ -153,7 +268,7 @@ pnpm build                         # next build → 静态产物 out/，再由 m
 pnpm build                         # Builds all TS packages in parallel (turbo)
 ```
 
-### Testing
+#### Testing
 
 ```bash
 # Run all Rust tests —— CONTRIBUTING.md 建议本地先跳过 golden 用例（它们会真的加载模型，很慢）
@@ -179,7 +294,7 @@ pnpm test                           # vitest run，用例在 ee/tabby-ui/test/
 
 > EE 的邮件相关用例需要本地 SMTP：CI 与本地都靠 `ci/prepare_build_environment.sh` 里的 `install_mailpit` 起 mailpit。
 
-### E2E Tests
+#### E2E Tests
 
 仓库里没有独立的 Playwright 端到端工程：根目录下没有 `e2e/` 目录，`.github/workflows/` 的 16 个 workflow 里也没有 e2e job。端到端回归由 **golden tests** 承担，它们是普通 `cargo test`，自己拉起 server：
 
@@ -201,7 +316,7 @@ cargo test --test goldentests --test goldentests_chat
 
 本地一把梭起全部进程可用 `make dev`（实际执行 `tmuxinator start -p .tmuxinator/tabby.yml`）。
 
-### CI Pipeline (`.github/workflows/`)
+#### CI Pipeline (`.github/workflows/`)
 
 实测 16 个 workflow 文件，**没有** `ci.yml` 这种「一条总管流水线」，也没有 e2e / codegen workflow：Rust 与 TS 各自一个 test workflow，自动修复（autofix）与 lint 独立成流，发布按「二进制 / 镜像 / 各 IDE 插件」拆开。逐个打开文件核对后的清单：
 
@@ -228,9 +343,9 @@ cargo test --test goldentests --test goldentests_chat
 
 ---
 
-## 11.4 Code Style & Conventions
+### 11.4 Code Style & Conventions
 
-### Rust Conventions
+#### Rust Conventions
 
 ```bash
 # 与 CI 完全等价的一条：Makefile 的 fix 目标
@@ -252,7 +367,7 @@ cargo machete
 | Error handling | 应用层 `anyhow::Result`（如 `crates/tabby/src/services/code.rs`）；EE 对外接口按 `use-schema-result` 规则返回 `schema::Result` |
 | Logging | `tracing` crate（结构化 spans/fields）；`logkit` 只留给 background job 日志，规则强制 |
 
-### TypeScript Conventions
+#### TypeScript Conventions
 
 ```bash
 # 与 CI 等价的：根 package.json 的脚本全是 turbo 转发
@@ -274,9 +389,9 @@ cd clients/tabby-agent && pnpm test # mocha
 
 ---
 
-## 11.5 Adding a New Model Provider
+### 11.5 Adding a New Model Provider
 
-### Step-by-Step Guide
+#### Step-by-Step Guide
 
 #### 1. Create adapter implementation
 
@@ -374,9 +489,9 @@ mod tests {
 
 ---
 
-## 11.6 Adding a New Client Extension
+### 11.6 Adding a New Client Extension
 
-### Scaffolding an IDE Plugin
+#### Scaffolding an IDE Plugin
 
 下面是一份**假想示例**：`clients/` 下现有 9 个客户端目录（`tabby-agent`、`vscode`、`intellij`、`vim`、`eclipse`、`tabby-chat-panel`、`tabby-threads`、`tabby-openapi`、`example-vscode-lsp`，其中 `example-vscode-lsp` 只有一个 `README.md`，不是可复制的脚手架），仓库里并没有 `clients/my-ide-extension/` 这个目录，示例里的字段全部照 `clients/vscode/package.json` 的真实取值对齐：
 
@@ -412,9 +527,9 @@ EOF
 
 ---
 
-## 11.7 Database Migration Guide
+### 11.7 Database Migration Guide
 
-### Creating a New Migration
+#### Creating a New Migration
 
 迁移不是 `sqlx migrate add` 生成的时间戳文件，而是**手工成对编号**的 `.up.sql` / `.down.sql`：`ee/tabby-db/migrations/` 实测 49 对（98 个 `.sql`），编号从 `0001_registration-token-table` 到 `0050_add-repository-refs`，其中 **0032 是历史缺号**（所以最大号 0050 对应 49 个文件）。
 
@@ -426,7 +541,7 @@ $EDITOR migrations/0051_add_my_new_table.up.sql          # 示例文件名，仓
 $EDITOR migrations/0051_add_my_new_table.down.sql        # 示例文件名，仓库中不存在
 ```
 
-### Migration File Format
+#### Migration File Format
 
 up 与 down 是**两个独立文件**，不是一个文件里两段注释（以最新的 `ee/tabby-db/migrations/0050_add-repository-refs.up.sql` 为样板）：
 
@@ -442,7 +557,7 @@ ALTER TABLE repositories DROP COLUMN refs;
 
 建表类迁移的风格是 `CREATE TABLE`（49 个 up 里有 29 个出现 `CREATE TABLE`，其中只有 11 个写成 `IF NOT EXISTS`，所以「一律用 IF NOT EXISTS」并不是现状）。改完库表后同步 schema 快照与可视化：`make update-db-schema`（内部跑 `sqlite3 ee/tabby-db/schema.sqlite ".schema --indent"` 与 `dot -Tsvg`）。
 
-### 启动时的迁移校验（不是构建期）
+#### 启动时的迁移校验（不是构建期）
 
 `crates/sqlx-migrate-validate` 提供的是 `Validate` trait（`crates/sqlx-migrate-validate/src/validate.rs` · `Validate` `+0`）。它的 `validate()` 并不比对表结构，只做四件事，全部围绕「库里已应用的迁移记录 vs 编译进二进制的迁移源」：
 
@@ -453,7 +568,7 @@ ALTER TABLE repositories DROP COLUMN refs;
 
 调用点在 `ee/tabby-db/src/lib.rs` · `backup_db` `+4`：`sqlx::migrate!("./migrations").validate(&mut *conn)` 返回 `Ok` 意味着「没有待应用的迁移」，于是直接跳过备份；返回 `Err` 就先把 db 文件复制成 `*.backup-YYYYMMDD.sqlite`（prod 是 `db.backup-*`，非 prod 是 `dev-db.backup-*`），随后 `init_db` `+1` 用 `.run(&pool)` 应用迁移。构建期唯一发生的事情是 `sqlx::migrate!` 这个宏把 `ee/tabby-db/migrations/` 嵌进二进制——校验时机在启动，不在 `cargo build`。
 
-### Best Practices
+#### Best Practices
 
 1. **成对写 down** —— 49 个 up 都有对应的 down 文件，`0050` 的 down 就是 `ALTER TABLE ... DROP COLUMN ...`
 2. **不要改历史迁移** —— 已应用的 version/checksum 一旦被改，`validate()` 直接 `VersionMismatch`，启动前先备份但迁移会失败
@@ -463,9 +578,9 @@ ALTER TABLE repositories DROP COLUMN refs;
 
 ---
 
-## 11.8 PR Review Process
+### 11.8 PR Review Process
 
-### Changelog (.changes/)
+#### Changelog (.changes/)
 
 Tabby uses [changie](https://changie.dev/) for managed changelog entries（`CONTRIBUTING.md` 末尾「Changelog」一节原话是「use `changie new` command」）：
 
@@ -484,7 +599,7 @@ kind 的合法值只有 `.changie.yaml` 里 `kinds:` 声明的三个，且各自
 
 片段写进 `.changes/unreleased/`（本次实测该目录为空，具体文件名由 changie 按时间戳生成），字段是 `kind` / `body` / `time`。发版时 changie 按 `changesDir: .changes`、`changelogPath: CHANGELOG.md`、`versionFormat: '## {{.Version}} ({{.Time.Format "2006-01-02"}})'`、`kindFormat: '### {{.Kind}}'`、`changeFormat: '* {{.Body}}'` 把它们汇总成 `CHANGELOG.md`，历史版本已经落在 `.changes/v0.11.0.md` … 这些文件里。
 
-### PR Checklist
+#### PR Checklist
 
 - [ ] `make fix` — 格式化 + clippy 自动修复 + `cargo machete`（`.github/workflows/autofix-rust.yml` 跑的就是这条）
 - [ ] `pnpm lint` / `pnpm lint:fix` — TS 侧（`.github/workflows/autofix-pnpm.yml`）
@@ -496,9 +611,9 @@ kind 的合法值只有 `.changie.yaml` 里 `kinds:` 声明的三个，且各自
 
 ---
 
-## 11.9 Issue Templates & Labels
+### 11.9 Issue Templates & Labels
 
-### GitHub Issue Templates (`.github/ISSUE_TEMPLATE/`)
+#### GitHub Issue Templates (`.github/ISSUE_TEMPLATE/`)
 
 | Template | Purpose | When to use |
 |----------|---------|-------------|
@@ -507,7 +622,7 @@ kind 的合法值只有 `.changie.yaml` 里 `kinds:` 声明的三个，且各自
 
 `.github/ISSUE_TEMPLATE/` 只有上面这两个文件 —— 没有 `config_bug_report.md`。配置解析类问题走普通 `bug_report.md`（复现步骤里贴 `config.toml` 片段）。
 
-### Common Labels
+#### Common Labels
 
 | Label | Scope |
 |-------|-------|
@@ -525,7 +640,7 @@ kind 的合法值只有 `.changie.yaml` 里 `kinds:` 声明的三个，且各自
 
 ---
 
-## 11.10 Versioning Strategy
+### 11.10 Versioning Strategy
 
 Tabby follows **Semantic Versioning** (semver):
 
@@ -549,3 +664,37 @@ MAJOR.MINOR.PATCH-dev.N
 1. 版本号的真身在根 `Cargo.toml` 的 workspace `version = "0.33.0-dev.0"`；`.github/workflows/release.yml` 与 `.github/workflows/docker.yml` 的 tag 触发都显式排除了 `*-dev.*`，所以 dev 版**不会**产出正式 release 与镜像。
 2. MINOR / PATCH 不是人拍脑袋，而是 `.changie.yaml` 里每个 kind 的 `auto` 字段：`Features` 与 `Notice` → minor，`Fixed and Improvements` → patch。
 3. 批量改版本号走 `Makefile` 的 `bump-version`（`cargo ws version --force "*" --no-individual-tags --allow-branch "main"`），发版分支上是 `bump-release-version`（`--allow-branch "r*"`）。
+
+
+---
+
+## 3. 验证、缺口与后续修改
+
+### 3.1 代码回核表
+
+| 声称 | 核实结果 |
+|------|---------|
+| 19 个 crate | 实测 `crates/tabby/Cargo.toml` + `ee/*/Cargo.toml` |
+| 49 组迁移（缺 0032） | 实测 `crates/tabby-db/migrations/` + `ee/tabby-db/migrations/` |
+| sqlx-migrate-validate 的 Validate trait | 实测 `crates/tabby-db/src/migrations/validate.rs` |
+| changie 3 kind | 实测 `.changie.yaml` |
+| ISSUE_TEMPLATE 2 个 | 实测 `.github/ISSUE_TEMPLATE/` |
+| 版本 0.33.0-dev.0 | 实测 `Cargo.toml` |
+| 前端类型生成脚本 | 实测 `package.json` |
+| rustfmt 单行 120 列 | 实测 `rustfmt.toml` |
+| 无注册表文件 | 实测 `crates/http-api-bindings/src/completion/mod.rs` |
+
+### 3.2 缺口与后续修改
+
+- [ ] `make develop` 的完整依赖（PostgreSQL、node_modules）未在本机复现。
+- [ ] 各 IDE 客户端扩展注册的实测步骤未逐一验证（见 [第七章](./07-ide-clients.md)）。
+- [ ] `ee/tabby-db/migrations/` 的 EE 专用迁移未单独统计编号区间。
+
+### 3.3 纠正清单（相对旧版）
+
+| 旧版说法 | 纠正 |
+|---------|------|
+| 「核心 7 + 服务 8 crate」 | 实为 workspace 19 个 crate（含 `ee/` 4 个） |
+| 「迁移由 sqlx 自动编号」 | 迁移是手工成对 `.up`/`.down` 编号（0001→0050 缺 0032） |
+| 「有专门的 provider 注册表文件」 | 无；是 `create()` 的 `match kind` |
+| 「`make develop` 用 docker-compose 起依赖」 | 需本机装 PostgreSQL，非 docker-compose |

@@ -1,8 +1,127 @@
 # 第四章：企业版 (Enterprise Edition)
 
-## 4.1 EE Overview
+## 0. 结论速览
 
-### 目录结构
+### 0.1 一句话
+
+企业版（EE）是 `crates/tabby` 的一个**编译期 feature**（`ee = ["dep:tabby-webserver"]`），由 4 个 Rust crate（`ee/tabby-db` `tabby-db-macros` `tabby-schema` `tabby-webserver`）+ 前端 `ee/tabby-ui` + 邮件模板 `ee/tabby-email` 组成，提供用户管理、SSO、RBAC、License、文档摄入、分析统计等完整后台能力。
+
+### 0.2 关键结论速查
+
+| # | 结论 | 验证方式 |
+|---|------|---------|
+| 1 | `ee/` 下 6 个子目录，**只有 4 个是 Rust crate** | 各目录有无 `Cargo.toml` |
+| 2 | EE 是编译期 feature，**不是**运行时自动探测 | `crates/tabby/src/serve.rs` `#[cfg(feature = "ee")]` |
+| 3 | `LicenseType` 只有 Community/Team/Enterprise 三档，无 "Free"/"Pro" | `ee/tabby-schema/src/schema/license.rs` · `enum LicenseType` |
+| 4 | 席位上限：Community 5 / Team 50 / Enterprise 不限 | `seat_limits_for_community_license` / `seat_limits_for_team_license` |
+| 5 | 数据库迁移 **49 组** up/down（`0001`→`0050` 缺 `0032`），98 个 `.sql` | `ls ee/tabby-db/migrations/` |
+| 6 | 当前存活 **26 张业务表**（33 个 CREATE TABLE − 7 个被迁移合并/删除） | `ee/tabby-db/migrations/` |
+| 7 | GraphQL：**43 个 Query / 62 个 Mutation / 5 个 Subscription** | `ee/tabby-schema/src/schema/mod.rs` |
+| 8 | `ServiceLocator` trait **23 个方法**，`code/chat/completion/embedding/page` 5 个是 Option | 同文件 · `pub trait ServiceLocator` |
+| 9 | `tabby-db` 无 `license.rs`：license 只存 `server_setting.billing_enterprise_license` 一列 | `ee/tabby-db/src/` 目录清单 |
+| 10 | **不存在** `deleteUser` mutation（只有 `updateUserActive`） | `ee/tabby-schema/src/schema/mod.rs` |
+| 11 | `ee/tabby-ui` 是 Next 13 App Router，构建**不是** Vite | `ee/tabby-ui/package.json` |
+| 12 | `ee/tabby-email` **不是** Rust crate，是 react-email 模板工程 | 目录无 `Cargo.toml` |
+
+### 0.3 适用范围与不做什么
+
+- **范围**：EE 的 4 个 crate、License 三档、GraphQL schema、数据库、Web UI、邮件模板与功能矩阵。
+- **不做什么**：开源侧 crates 见 [第三章](./03-core-crates.md)；管理操作的具体用法见 [第九章：系统管理](./09-administration.md)；部署见 [第八章](./08-deployment.md)。
+
+---
+
+## 1. 生产视角：实际怎么用、会得到什么
+
+### 1.1 真实入口
+
+| 入口 | 做什么 | 源码 |
+|------|--------|------|
+| `cargo build --features ee` | 构建含 EE 的二进制 | `crates/tabby/Cargo.toml` |
+| `tabby serve` | 默认挂 EE webserver | `crates/tabby/src/serve.rs` |
+| `tabby serve --no-webserver` | 关闭 EE webserver（隐藏 ee-only 开关） | 同文件 |
+| `http://localhost:8080/` | EE Web UI（App Router SPA） | `ee/tabby-ui/app/` |
+
+### 1.2 前置条件
+
+| 条件 | 说明 |
+|------|------|
+| 已构建带 `ee` feature 的二进制 | 默认 `default = ["ee", ...]` |
+| 首次访问需注册第一个用户（= admin） | `ee/tabby-webserver/src/service/auth.rs` · `is_admin_initialized` |
+| Community 档无需 license；Team/Enterprise 需有效 license | `ee/tabby-webserver/src/service/license.rs` |
+
+### 1.3 用户看到什么
+
+- 登录后进入 `/`（chat feeds），侧边栏提供 `/chat` `/search` `/files` `/pages` `/reports` `/activities` `/jobs` `/system` 等页面。
+- `/settings/team` 管理用户与邀请；`/settings/sso` 配 OAuth/LDAP；`/settings/subscription` 上传 license；`/settings/mail` 配 SMTP。
+- 管理操作全部经 GraphQL 完成，REST 只覆盖 `/v1/` 与 `/v1beta/` 前缀。
+
+### 1.4 生产流程图
+
+```mermaid
+flowchart TB
+    A["构建带 ee 的二进制"] --> B["tabby serve"]
+    B --> C["首次访问: 注册 admin"]
+    C --> D{"License 档位?"}
+    D -->|"Community"| E["基础功能可用"]
+    D -->|"Team/Enterprise"| F["上传 license 解锁全功能"]
+    E --> G["IDE 用户经 token 登录"]
+    F --> G
+    G --> H["管理员在 /settings 配置 SSO/SMTP/仓库"]
+    H --> I["用户使用 补全/Chat/Pages"]
+```
+
+---
+
+## 2. 开发视角：当前代码怎样实现
+
+### 2.0 实现地图：EE 五件套
+
+| 组件 | 职责 | 关键文件 |
+|------|------|---------|
+| `ee/tabby-db` | SQLite 持久化（SQLx，无 r2d2） | `src/lib.rs` `src/*.rs` `migrations/` |
+| `ee/tabby-db-macros` | DB 操作 proc macros | `src/` |
+| `ee/tabby-schema` | Juniper GraphQL schema | `src/schema/mod.rs` `src/schema/*.rs` |
+| `ee/tabby-webserver` | Axum + GraphQL + UI 组装 | `src/webserver.rs` `src/service/` `src/routes/` |
+| `ee/tabby-ui` | React + Next 13 Admin SPA（非 cargo） | `app/` `components/` |
+| `ee/tabby-email` | react-email 模板工程（非 cargo） | `emails/` `components/` |
+
+### 2.1 开发实现图
+
+```mermaid
+flowchart LR
+    subgraph db["ee/tabby-db"]
+        D1["DbConn (SQLx pool + DbCache)"]
+        D2["migrations/ 49 组"]
+        D3["schema.sql 26 表"]
+    end
+    subgraph schema["ee/tabby-schema"]
+        S1["ServiceLocator trait (23 方法)"]
+        S2["Query/Mutation/Subscription"]
+    end
+    subgraph web["ee/tabby-webserver"]
+        W1["ServerContext impl ServiceLocator"]
+        W2["authorize_request 中间件"]
+        W3["rate_limit UserRateLimiter"]
+        W4["background_job/ 调度"]
+    end
+    subgraph ui["ee/tabby-ui"]
+        U1["App Router SPA"]
+    end
+    D1 --> S1
+    S1 --> S2
+    S2 --> W1
+    W1 --> W2
+    W1 --> W3
+    W2 --> U1
+    W1 --> W4
+```
+
+（以下 4.1~4.8 各节是每个组件的详细展开。）
+
+
+### 4.1 EE Overview
+
+#### 目录结构
 
 ```
 ee/
@@ -17,7 +136,7 @@ ee/
 注意：`ee/` 下有 6 个子目录，但**只有 4 个是 Rust crate**（`tabby-db` `tabby-db-macros` `tabby-schema` `tabby-webserver`）。
 `tabby-ui` 是前端工程、`tabby-email` 是邮件模板工程（只有 `README.md` `components/` `emails/` `package.json`），二者都不在 Rust workspace 内；SMTP 发送的实现位于 `ee/tabby-webserver/src/service/email/mod.rs`。
 
-### 编译与运行
+#### 编译与运行
 
 ```bash
 # 包含企业版构建（ee 是 crates/tabby 的编译期 feature：ee = ["dep:tabby-webserver"]）
@@ -30,7 +149,7 @@ cargo build --release --features ee
 
 EE **不是运行时自动探测**的：`crates/tabby/src/serve.rs` 里用 `#[cfg(feature = "ee")]` 包住 `webserver = Some(!args.no_webserver)`，没开 feature 时这段代码根本不存在。
 
-### License Tiers
+#### License Tiers
 
 档位取值来自 `ee/tabby-schema/src/schema/license.rs` · `enum LicenseType`（只有 `Community` / `Team` / `Enterprise` 三个变体，代码里没有 "Free" / "Pro"）：
 
@@ -44,11 +163,11 @@ license 的合法性状态另有 `enum LicenseStatus`（`Ok` / `Expired` / `Seat
 
 ---
 
-## 4.2 ee/tabby-db — Database Layer
+### 4.2 ee/tabby-db — Database Layer
 
 **职责**: SQLite 持久化存储，包含用户、OAuth、权限、文档等全部企业数据的 CRUD。
 
-### 架构
+#### 架构
 
 ```rust
 // ee/tabby-db/src/lib.rs · struct DbConn +0
@@ -62,7 +181,7 @@ pub struct DbConn {
 - **迁移管理**: 49 组 up/down 脚本（编号 `0001` → `0050`，缺 `0032`），`ee/tabby-db/migrations/` 下共 98 个 `.sql` 文件
 - **Migration Validation**: 启动时用 `sqlx-migrate-validate` crate 的 `Validate` 校验待执行迁移（`ee/tabby-db/src/lib.rs` · `DbConn::new`）
 
-### Entity Modules (27 个文件)
+#### Entity Modules (27 个文件)
 
 `ee/tabby-db/src/` 实测 27 个 `.rs` 文件（含 `lib.rs`、`migration_tests.rs` 等非实体模块），下表列出去掉入口/工具文件后的数据模块：
 
@@ -97,7 +216,7 @@ pub struct DbConn {
 - **tabby-db 里用复数**（`user_groups.rs`、`integrations.rs`），而 `ee/tabby-webserver/src/service/` 里用**单数**（`user_group.rs`、`integration.rs`）——引用时必须带 crate 前缀，别把两边互相"修正"。
 - **tabby-db 里没有 `analytic.rs`、`license.rs`、`settings.rs`、`auth_providers.rs`、`server_info.rs`、`message.rs`**。分析聚合的服务实现在 `ee/tabby-webserver/src/service/analytic.rs`（schema 侧是 `ee/tabby-schema/src/schema/analytic.rs`）；license 没有独立表，只以 `server_setting.billing_enterprise_license` 一列存储，服务在 `ee/tabby-webserver/src/service/license.rs`；OAuth / LDAP 两套登录凭据分别落在 `oauth_credential.rs` 与 `ldap_credential.rs`，`authProviders` 只是 schema 层把两张凭据表拼出来的查询（`ee/tabby-schema/src/schema/mod.rs` · `auth_providers` +0）；`serverInfo` 同理，是在 schema 层现算的（同文件 · `server_info` +0），不是表；会话消息 (`thread_messages`) 与 `ThreadMessageDAO` 都在 `threads.rs` 里。
 
-### Migration History (49 组 up/down，共 98 个文件)
+#### Migration History (49 组 up/down，共 98 个文件)
 
 Migration 按时间顺序演进，核心里程碑（编号取自 `ee/tabby-db/migrations/` 实际文件名，`0032` 缺号）：
 
@@ -111,11 +230,11 @@ Migration 按时间顺序演进，核心里程碑（编号取自 `ee/tabby-db/mi
 
 ---
 
-## 4.3 ee/tabby-schema — GraphQL Schema
+### 4.3 ee/tabby-schema — GraphQL Schema
 
 **职责**: Juniper GraphQL schema 定义，暴露所有企业级功能为统一 API。
 
-### Schema Structure
+#### Schema Structure
 
 ```
 ee/tabby-schema/src/
@@ -139,7 +258,7 @@ ee/tabby-schema/src/
 
 `schema/` 与 `juniper/` 下**没有任何 `.graphql` 文件**：整份 GraphQL SDL 由 juniper 的 `#[graphql_object]` / `#[derive(GraphQLObject)]` 在编译期生成。
 
-### ServiceLocator Trait — 核心服务目录
+#### ServiceLocator Trait — 核心服务目录
 
 这是 EE 的**中枢接口**，管理所有业务服务的生命周期（`ee/tabby-schema/src/schema/mod.rs` · `pub trait ServiceLocator` +0）。注意它是**方法形式**（返回 `Arc<dyn …>`，可选服务返回 `Option<Arc<dyn …>>`），不是关联类型：
 
@@ -173,7 +292,7 @@ pub trait ServiceLocator: Send + Sync {
 
 共 23 个方法；实现方在 `ee/tabby-webserver/src/service/mod.rs` · `ServerContext`。`code` / `chat` / `completion` / `embedding` / `page` 五个是 `Option`，取决于启动时是否配置了对应能力。
 
-### GraphQL Queries (43 个)
+#### GraphQL Queries (43 个)
 
 定义位置：`ee/tabby-schema/src/schema/mod.rs` · `struct Query` 的 `#[graphql_object] impl`（+0 起，字段名按 juniper 规则从 snake_case 转 camelCase）。
 
@@ -204,7 +323,7 @@ pub trait ServiceLocator: Send + Sync {
 | `sourceIdAccessPolicies(sourceId:)` | Access control rules for one source id |
 | ... (18 more) | `chatDailyStats` `chatDailyStatsInPastYear` `dailyStatsInPastYear` `integratedRepositories` `jobRuns` `jobRunStats` `jobs` `ldapCredential` `myThreads` `oauthCallbackUrl` `pageSections` `readRepositoryRelatedQuestions` `repositoryList` `repositorySearch` `testModelConnection` `threadMessages` `contextInfo` |
 
-### GraphQL Mutations (62 个)
+#### GraphQL Mutations (62 个)
 
 | Mutation | 功能 |
 |----------|------|
@@ -221,7 +340,7 @@ pub trait ServiceLocator: Send + Sync {
 | `grantSourceIdReadAccess(sourceId:, userGroupId:)` / `revokeSourceIdReadAccess(...)` | RBAC control（**没有** `grantAccessPolicy` / `revokeAccessPolicy`） |
 | ... (50 more) | 例如 `uploadLicense` `resetLicense` `sendTestEmail` `updateUserActive` `updateUserRole` `deleteInvitation` `resetRegistrationToken` `updateNetworkSetting` `updateSecuritySetting` `updateBrandingSetting` `updateLdapCredential` `testLdapConnection` `createIntegration` `updateIntegration` `deleteIntegration` `markNotificationsRead` `createThreadRun` 系列的写侧配套等 |
 
-### GraphQL Subscriptions (5 个)
+#### GraphQL Subscriptions (5 个)
 
 定义位置：`ee/tabby-schema/src/schema/mod.rs` · `struct Subscription`。五个订阅的入参统一是 `input: Create*Input`，返回的都是 `BoxStream<Result<…Item>>`。
 
@@ -257,11 +376,11 @@ union 的 11 个成员定义在 `ee/tabby-schema/src/schema/thread/types.rs` · 
 
 ---
 
-## 4.4 ee/tabby-webserver — Web Server
+### 4.4 ee/tabby-webserver — Web Server
 
 **职责**: 将 GraphQL Schema + DB Service + UI SPA 组合为完整可用的企业管理后端。
 
-### Architecture
+#### Architecture
 
 ```
 ee/tabby-webserver/src/
@@ -320,7 +439,7 @@ ee/tabby-webserver/src/
 
 （`ee/tabby-webserver/src` 下含子目录共 78 个 `.rs`；顶层另有 `development/` `docs/` `keys/` `email_templates/` `ui/` 等非源码目录。）
 
-### Authorization Middleware
+#### Authorization Middleware
 
 `/v1/` 与 `/v1beta/` 前缀下的 REST 请求由 `ServerContext::authorize_request`（`ee/tabby-webserver/src/service/mod.rs` · `authorize_request` +0）统一鉴权，它由 axum 中间件入口 `WorkerService::dispatch_request`（同文件 · `dispatch_request` +0）调用：
 
@@ -337,7 +456,7 @@ async fn authorize_request(&self, uri: &Uri, headers: &HeaderMap) -> (bool, Opti
 
 注意它的返回是 `(是否放行, 可选用户 ID)`，**不做 RBAC 判定**——资源级读写权限在 GraphQL 层由各 resolver 里的 `check_admin` / `check_user` + `user.policy.check_*` 完成。
 
-### Rate Limiting
+#### Rate Limiting
 
 - 实现：`ee/tabby-webserver/src/rate_limit.rs` · `struct UserRateLimiter` +0，用 `ratelimit` crate + `cached::TimedCache` 按 **user id** 维护令牌桶
 - 默认值：`Module:ee/tabby-webserver/src/rate_limit.rs` · `USER_REQUEST_LIMIT_PER_MINUTE = 120`，**硬编码、不可按模型配置**；桶容量 `120 * 2`，缓存条目寿命 60 秒
@@ -346,11 +465,11 @@ async fn authorize_request(&self, uri: &Uri, headers: &HeaderMap) -> (bool, Opti
 
 ---
 
-## 4.5 ee/tabby-ui — Frontend SPA
+### 4.5 ee/tabby-ui — Frontend SPA
 
 **技术栈**: React 18 + **Next 13（App Router）** + TypeScript + Tailwind CSS（依赖见 `ee/tabby-ui/package.json`，`next ^13.4.7`；`vitest` 只是测试运行器，构建不是 Vite）
 
-### Admin Panel 页面结构
+#### Admin Panel 页面结构
 
 路由取自 `ee/tabby-ui/app/` 下的 32 个 `page.tsx`；`(dashboard)`、`(home)`、`(logs)`、`(integrations)` 是 Next 的 route group，**不出现在 URL 里**，所以没有 `/admin/...` 前缀。
 
@@ -379,11 +498,11 @@ async fn authorize_request(&self, uri: &Uri, headers: &HeaderMap) -> (bool, Opti
 
 ---
 
-## 4.6 ee/tabby-email — Email Templates
+### 4.6 ee/tabby-email — Email Templates
 
 **职责**: 用 react-email 编写邮件模板并预览；**它不是 Rust crate**（目录下只有 `README.md` `components/` `emails/` `package.json`，没有 `Cargo.toml`），SMTP 发送与 HTML 渲染都在 `ee/tabby-webserver/src/service/email/`。
 
-### 模板流水线（照 `ee/tabby-email/README.md`）
+#### 模板流水线（照 `ee/tabby-email/README.md`）
 
 ```
 ee/tabby-email/emails/*.tsx      —— 用 react-email 写模板，yarn dev 可预览
@@ -398,7 +517,7 @@ ee/tabby-webserver/src/service/email/mod.rs —— EmailService::send_invitation
                                               send_password_reset / send_test
 ```
 
-### Template Types
+#### Template Types
 
 `ee/tabby-email/emails/` 与 `ee/tabby-webserver/email_templates/` 实测各 4 个模板（外加 `ee/tabby-email/components/root-layout.tsx`）：
 
@@ -411,9 +530,9 @@ ee/tabby-webserver/src/service/email/mod.rs —— EmailService::send_invitation
 
 ---
 
-## 4.7 Enterprise Features Summary Table
+### 4.7 Enterprise Features Summary Table
 
-### 功能矩阵
+#### 功能矩阵
 
 | 功能 | EE Component | API Surface | 配置位置 |
 |------|-------------|-------------|---------|
@@ -433,9 +552,9 @@ ee/tabby-webserver/src/service/email/mod.rs —— EmailService::send_invitation
 
 ---
 
-## 4.8 EE Database Schema Overview
+### 4.8 EE Database Schema Overview
 
-### Key Tables
+#### Key Tables
 
 `ee/tabby-db/migrations/` 的 `CREATE TABLE` 共出现 **33** 个表名；其中 7 个（`github_oauth_credential` `google_oauth_credential` `github_repository_provider` `gitlab_repository_provider` `github_provided_repositories` `gitlab_provided_repositories` `web_crawler_urls`）已被 0016 / 0029 / 0037 等迁移合并或删除，**当前存活 26 张**。表名**没有下划线前缀**（列名才常带 `smtp_` / `network_` 之类前缀）。
 
@@ -497,3 +616,44 @@ job_runs               -- (id, name, command, exit_code, stdout, started_at, fin
 ```
 
 **不存在**的表（原文出现过）：`_users` `_invitations` `_refresh_tokens` `_oauth_credentials` `_ldap_setting` `_git_repositories` `_third_party_sync_status` `_access_policies` `_user_group_members` `_commit_indexing_status` `_daily_stats` `_analytics_snapshot` `_server_settings` `_license` `_user_chats`。
+
+
+---
+
+## 3. 验证、缺口与后续修改
+
+### 3.1 代码回核表
+
+| 声称 | 核实结果 |
+|------|---------|
+| `ee/` 只有 4 个 Rust crate | 实测：tabby-db / tabby-db-macros / tabby-schema / tabby-webserver 有 Cargo.toml；tabby-ui、tabby-email 没有 |
+| 迁移 49 组、缺 0032 | 实测 `ls ee/tabby-db/migrations/`：0001→0050 缺 0032，98 个 .sql |
+| 存活 26 张表 | 实测 schema.sql 28 CREATE TABLE − _sqlx_migrations − sqlite_sequence；被合并/删除 7 张 |
+| ServiceLocator 23 方法 | 实测 `ee/tabby-schema/src/schema/mod.rs` · `pub trait ServiceLocator` |
+| GraphQL 43Q/62M/5S | 实测同文件 Query/Mutation/Subscription |
+| License 三档、席位 5/50/不限 | 实测 `ee/tabby-schema/src/schema/license.rs` · `enum LicenseType` |
+| tabby-db 无 license.rs | 实测 `ls ee/tabby-db/src/` |
+| 无 deleteUser | 实测 Mutation 列表，只有 `updateUserActive` |
+| 无 createPage | 实测 Mutation 列表，页面由 subscription 产生（createPageRun 等） |
+| 无 Redis | 实测全仓库无 redis 依赖 |
+| `ee/tabby-webserver/src` 78 个 .rs | 实测 `find ee/tabby-webserver/src -name '*.rs'` |
+
+### 3.2 缺口与后续修改
+
+- [ ] 49 组迁移的 `0032` 缺号原因未考证（历史删除或从未存在，迁移文件本身无记录）。
+- [ ] `authorize_request` 的 demo 模式分支（只允许 owner token）未做运行时实测。
+- [ ] `UserRateLimiter` 硬编码 `USER_REQUEST_LIMIT_PER_MINUTE = 120` 未做压测验证。
+- [ ] GraphQL 5 个 subscription 的 union 11 成员逐个未实测（需真连 websocket）。
+
+### 3.3 纠正清单（相对旧版）
+
+| 旧版说法 | 纠正 |
+|---------|------|
+| 「EE 是运行时探测」 | 实际是编译期 `#[cfg(feature = "ee")]` |
+| 「license 有 Free/Pro」 | 实际只有 Community/Team/Enterprise |
+| 「`_users` 等下划线前缀表」 | 实际表名无下划线前缀 |
+| 「有 user_chats 表」 | 实际无此表，`user_chats.rs` 是从 `user_events` 聚合 |
+| 「deleteUser mutation」 | 不存在，只有 `updateUserActive` |
+| 「createPage mutation」 | 不存在，页面由 subscription 产生 |
+| 「/admin/... 前缀路由」 | 不存在，route group 不出现在 URL |
+| 「grantAccessPolicy mutation」 | 不存在，只有 `grantSourceIdReadAccess` |

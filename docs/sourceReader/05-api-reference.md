@@ -1,11 +1,147 @@
-# 第五章：API 参考
+# 第五章：API 参考（REST + GraphQL + MCP）
 
-> 本章所有端点、字段名、默认值均来自当前提交实测。路由注册在 [crates/tabby/src/serve.rs](file:///Users/vincent/workspace/16_AI/tabby/crates/tabby/src/serve.rs) · `api_router` `+0`；EE 侧追加路由在 [ee/tabby-webserver/src/routes/mod.rs](file:///Users/vincent/workspace/16_AI/tabby/ee/tabby-webserver/src/routes/mod.rs) · `create` `+0`。
-> **注意**：本章刻意不沿用旧版「统一 `{data}` / `{error}` 信封」的说法 —— 代码里不存在这样的响应包装，见 §5.1.3。
+## 0. 结论速览
 
-## 5.1 REST API Overview
+### 0.1 一句话
 
-### 5.1.1 Base URL 与路由前缀
+Tabby 对外暴露三套 API：**REST**（`/v1/`、`/v1beta/`、`/metrics`，开源 + EE 共用）、**GraphQL**（EE 的 `/graphql`，juniper 编译期生成 SDL）、**MCP**（`/mcp/{repository}` 代码搜索端点）。REST 成功返回**裸资源**（无信封），错误是空 body + 状态码；`{data}` 信封只属于 GraphQL。
+
+### 0.2 关键结论速查
+
+| # | 结论 | 验证方式 |
+|---|------|---------|
+| 1 | REST 成功返回裸资源，**无** `{data}` / `{error}` 信封；错误是空 body + 状态码 | `crates/tabby/src/routes/*.rs` |
+| 2 | `/v1/completions` 请求体只有 **7 个字段**（无 `max_tokens`/`stop`），响应是 `{id, choices:[{index,text}], debug_data?, mode}` | `crates/tabby/src/services/completion.rs` |
+| 3 | prompt 模板只展开 `{prefix}`/`{suffix}`，**无** `{language}` | `completion_prompt.rs` · `build_prompt` |
+| 4 | `/v1/events` 合法 `type` 只有 `view`/`select`/`dismiss`，未知 type 返回 400 | `crates/tabby/src/routes/events.rs` |
+| 5 | `/v1/health` 的 `HealthState` **无状态字段**；`arch` 是 CPU 架构、GPU 在 `device` | `crates/tabby/src/services/health.rs` |
+| 6 | 模型清单是 `GET /v1beta/models`（`{completion, chat}` 数组），**不是** `GET /v1/models` | `crates/tabby/src/routes/models.rs` |
+| 7 | `/v1beta/server_setting` 单字段 `disable_client_side_telemetry` | `crates/tabby/src/routes/server_setting.rs` |
+| 8 | `/metrics` 只有 `axum-prometheus` 的 4 个 `axum_http_*`，**无自定义** `tabby_*` 指标 | `crates/tabby/src/routes/metrics.rs` |
+| 9 | GraphQL：43 Query / 62 Mutation / 5 Subscription；SDL 是签入文件，**无** `GET /graphql/schema` 路由 | `ee/tabby-schema/src/schema/mod.rs` |
+| 10 | GraphQL `User` 是 interface，无 `role`（是 `isAdmin`/`isOwner`/`isSsoUser`） | `ee/tabby-schema/src/schema/` |
+| 11 | subscription 的 `ThreadRunItem` 是 **union（11 成员）**，必须 `... on` 选字段 | `ee/tabby-schema/src/schema/thread/types.rs` |
+| 12 | MCP 端点未设 `TABBY_MCP_TOKEN` 时整段不挂载 | `crates/tabby-mcp-server/src/lib.rs` · `routes` |
+| 13 | 入站限流按用户 **120/min**（桶 240），health 豁免；1200 是**出站** provider 限流 | `ee/tabby-webserver/src/rate_limit.rs` |
+| 14 | 未配模型返回 **501**（不是 503）；503 在 REST 侧无对应实现 | `crates/tabby/src/routes/completions.rs` |
+
+### 0.3 适用范围与不做什么
+
+- **范围**：全部 REST 路由、GraphQL（query/mutation/subscription 计数 + 代表性字段）、MCP 端点、OpenAPI 与错误码。
+- **不做什么**：GraphQL 全字段逐条展开（太多，给代表性 + 计数）；MCP 完整协议见 [专题](../topics/topic-mcp-server.md)；IDE 客户端协议见 [第七章](./07-ide-clients.md)。
+
+---
+
+## 1. 生产视角：实际怎么用、会得到什么
+
+### 1.1 真实入口
+
+| 端点 | 方法 | 用途 | 源码 |
+|------|------|------|------|
+| `/v1/completions` | POST | 代码补全 | `crates/tabby/src/routes/completions.rs` |
+| `/v1/chat/completions` | POST | Chat（OpenAI 兼容 SSE） | `crates/tabby/src/routes/chat.rs` |
+| `/v1/events` | POST | 补全用量事件上报 | `crates/tabby/src/routes/events.rs` |
+| `/v1/health`、`/v1beta/health` | GET/POST | 健康检查 | `crates/tabby/src/routes/health.rs` |
+| `/v1beta/models` | GET | 支持的模型列表 | `crates/tabby/src/routes/models.rs` |
+| `/v1beta/server_setting` | GET | 服务端开关 | `crates/tabby/src/routes/server_setting.rs` |
+| `/metrics` | GET | Prometheus 指标 | `crates/tabby/src/routes/metrics.rs` |
+| `/graphql` | POST | EE 管理 API | `ee/tabby-webserver/src/routes/mod.rs` |
+| `/mcp/{repository}` | GET/POST/DELETE | MCP 代码搜索 | `crates/tabby-mcp-server/src/lib.rs` |
+
+### 1.2 前置条件
+
+| 条件 | 说明 |
+|------|------|
+| 配置 `[model.completion]` / `[model.chat]` | 否则对应端点 501 |
+| `/v1/`、`/v1beta/` 需 Bearer token | `ServerContext::authorize_request` |
+| GraphQL 需登录（JWT / auth token） | `ee/tabby-webserver/src/jwt.rs` |
+| MCP 需 `TABBY_MCP_TOKEN` | 否则整段不挂载 |
+| `/metrics` 无需鉴权 | 直接放行 |
+
+### 1.3 用户看到什么
+
+- 补全：`{id, choices:[{index,text}], debug_data?, mode}`，`mode` 是 `completion`/`next_edit` 二选一。
+- Chat：SSE 流（无名 `data:` 帧 + keep-alive 注释），流关闭即结束。
+- 健康：`{device, model, ...}`，无状态字段；判活看 `model` 就绪 + 返回 200。
+
+### 1.4 生产流程图
+
+```mermaid
+flowchart LR
+    subgraph clients["IDE / 客户端"]
+        C1["tabby-agent"]
+        C2["curl / 脚本"]
+    end
+    subgraph server["tabby serve"]
+        R1["REST /v1/* /v1beta/*"]
+        R2["GraphQL /graphql"]
+        R3["MCP /mcp/*"]
+        G["GraphQL 层 resolver"]
+    end
+    C1 --> R1
+    C2 --> R1
+    C2 --> R3
+    C1 --> R2
+    R2 --> G
+    R1 --> S1["services/"]
+    G --> S1
+    R3 --> S2["tabby-index 检索"]
+```
+
+---
+
+## 2. 开发视角：当前代码怎样实现
+
+### 2.0 实现地图
+
+| 区域 | 文件 | 内容 |
+|------|------|------|
+| 路由注册 / 超时层 / Swagger | `crates/tabby/src/serve.rs` | `api_router`、`struct ApiDoc` |
+| 补全 handler | `crates/tabby/src/routes/completions.rs` | POST `/v1/completions` |
+| Chat handler + SSE | `crates/tabby/src/routes/chat.rs` | POST `/v1/chat/completions` |
+| 事件 handler | `crates/tabby/src/routes/events.rs` | POST `/v1/events` |
+| 健康 handler | `crates/tabby/src/routes/health.rs` | GET/POST `/v1/health` |
+| 模型/设置 handler | `crates/tabby/src/routes/models.rs`、`server_setting.rs` | GET `/v1beta/*` |
+| 指标 + CORS | `crates/tabby/src/routes/metrics.rs`、`mod.rs` | `/metrics` |
+| 请求/响应类型 | `crates/tabby/src/services/completion.rs` | `CompletionRequest` 等 |
+| 事件类型 | `crates/tabby-common/src/api/event.rs` | `EventLog` |
+| EE 路由合并 / GraphQL 挂载 | `ee/tabby-webserver/src/routes/mod.rs` | `/graphql` |
+| GraphQL 根 | `ee/tabby-schema/src/schema/mod.rs` | Query/Mutation/Subscription |
+| MCP | `crates/tabby-mcp-server/src/lib.rs` | `/mcp/*` |
+
+### 2.1 开发实现图
+
+```mermaid
+flowchart TB
+    subgraph rest["REST 层"]
+        A["completions.rs"]
+        B["chat.rs (SSE)"]
+        C["events.rs"]
+        D["health.rs"]
+        E["models.rs / server_setting.rs"]
+    end
+    subgraph svc["services/"]
+        F["completion.rs 组装 prompt"]
+        G["code.rs 检索"]
+        H["event.rs 落盘 events/*.json"]
+        I["health.rs 快照"]
+    end
+    subgraph ee["EE 层"]
+        J["routes/mod.rs 合并 + GraphQL"]
+        K["service/mod.rs 鉴权 + 限流"]
+    end
+    A --> F --> G
+    B --> F
+    C --> H
+    D --> I
+    E --> F
+    J --> K
+```
+
+
+### 5.1 REST API Overview
+
+#### 5.1.1 Base URL 与路由前缀
 
 ```
 http://localhost:8080         # 默认 host 0.0.0.0 / port 8080（--host / --port）
@@ -24,7 +160,7 @@ https://your-domain.com       # 生产建议反代 + TLS
 > 实测路径清单（`api_router` 内逐条 `.route()`）：`/v1/events`、`/v1/health`（GET + POST 都注册）、`/v1beta/models`、`/v1/completions`、`/v1/chat/completions`、`/v1beta/chat/completions`、`/v1beta/server_setting`。
 > **`/v1/models` 不存在**（旧版文档常见误写），模型列表是 `/v1beta/models`。
 
-### 5.1.2 Authentication
+#### 5.1.2 Authentication
 
 认证行为取决于是否启用 EE webserver，这是文档里最容易写错的一点：
 
@@ -48,7 +184,7 @@ https://your-domain.com       # 生产建议反代 + TLS
 
 > 别把这个 120 和第十二章 `[http] rate_limit = 1200` 混为一谈：后者是**出站**限流（Tabby 作为客户端调用外部 HTTP provider），前者是**入站**按用户限流，只在 EE 生效。
 
-### 5.1.3 Response Format —— 没有统一信封
+#### 5.1.3 Response Format —— 没有统一信封
 
 实测结论：**不存在** `{ "data": ... }` / `{ "error": { code, message } }` 这类包装。
 
@@ -66,9 +202,9 @@ https://your-domain.com       # 生产建议反代 + TLS
 
 ---
 
-## 5.2 `/v1/completions` — Code Completion
+### 5.2 `/v1/completions` — Code Completion
 
-### Endpoint
+#### Endpoint
 
 ```
 POST /v1/completions
@@ -78,7 +214,7 @@ Content-Type: application/json
 处理函数 [crates/tabby/src/routes/completions.rs](file:///Users/vincent/workspace/16_AI/tabby/crates/tabby/src/routes/completions.rs) · `completions` `+0`；该路由额外包了一层 `TimeoutLayer`，超时秒数取 `[server] completion_timeout`（默认 30）。
 若服务端**没有**配置 completion 模型，路由仍注册，但 handler 是 `StatusCode::NOT_IMPLEMENTED` ⇒ 恒返回 **501**。
 
-### Request Body
+#### Request Body
 
 真实类型 [crates/tabby/src/services/completion.rs](file:///Users/vincent/workspace/16_AI/tabby/crates/tabby/src/services/completion.rs) · `CompletionRequest` `+0`，字段就这 7 个：
 
@@ -131,7 +267,7 @@ Content-Type: application/json
 
 `Segments` 定义在同文件 · `Segments` `+0`，10 个字段全为 `Option` 除 `prefix`。其中 `edit_history`（`EditHistory` `+0`）**仅当 `mode = "next_edit_suggestion"` 时必填**。
 
-### Response Body
+#### Response Body
 
 真实类型 · `CompletionResponse` `+0`：
 
@@ -159,7 +295,7 @@ Content-Type: application/json
 
 > **纠正**：旧文档写的 `{ "candidate": { "text", "finish_reason" }, "model" }` 是 **Tabby 0.1x 时代**的响应形态，当前代码里没有 `candidate`、没有 `finish_reason`、没有顶层 `model`。想要 `finish_reason` 得走 `/v1/chat/completions`。
 
-### Prompt Template Variables
+#### Prompt Template Variables
 
 服务端组装 prompt 的实现是 [crates/tabby/src/services/completion/completion_prompt.rs](file:///Users/vincent/workspace/16_AI/tabby/crates/tabby/src/services/completion/completion_prompt.rs) · `build_prompt` `+0`，只有一行模板展开：
 
@@ -174,7 +310,7 @@ strfmt!(prompt_template, prefix => prefix, suffix => suffix).unwrap()
 
 > **只有这两个变量**。**没有** `{language}` 占位符 —— 语言只用于选择 snippets 检索策略和后处理规则，不进模板。若 `prompt_template` 为 `None`，`build_prompt` 直接返回裸 `prefix`（FIM 由模型自身完成）。
 
-### FIM 模型声明
+#### FIM 模型声明
 
 本地 GGUF 模型的元数据文件是模型目录下的 `tabby.json`。**写入方**是 [crates/tabby-common/src/registry.rs](file:///Users/vincent/workspace/16_AI/tabby/crates/tabby-common/src/registry.rs) · `save_model_info` `+0`（内容来自 `registry-tabby` 注册表的 `ModelInfo`）；**读取方**是 [crates/llama-cpp-server/src/lib.rs](file:///Users/vincent/workspace/16_AI/tabby/crates/llama-cpp-server/src/lib.rs) · `PromptInfo` `+0` + `resolve_prompt_info` `+0`：
 
@@ -197,9 +333,9 @@ strfmt!(prompt_template, prefix => prefix, suffix => suffix).unwrap()
 
 外部 HTTP provider 走配置项 `[model.completion.http] prompt_template`（第十二章），约束同样是「必须同时含 `{prefix}` 与 `{suffix}`」。
 
-## 5.3 `/v1/chat/completions` — Chat（OpenAI 兼容）
+### 5.3 `/v1/chat/completions` — Chat（OpenAI 兼容）
 
-### Endpoint
+#### Endpoint
 
 ```
 POST /v1/chat/completions
@@ -209,7 +345,7 @@ Content-Type: application/json
 
 处理函数 [crates/tabby/src/routes/chat.rs](file:///Users/vincent/workspace/16_AI/tabby/crates/tabby/src/routes/chat.rs) · `chat_completions` `+0`，状态类型 `ChatState` `+0`（持有 `Arc<dyn ChatCompletionStream>` + `Arc<dyn EventLogger>`）。
 
-### Request Body
+#### Request Body
 
 请求体类型**不是 tabby 自定义的**，而是直接复用 `async-openai-alt = 0.26.2` 的 `CreateChatCompletionRequest` —— 即标准 OpenAI Chat Completions 载荷（`model`、`messages`、`temperature`、`top_p`、`max_tokens`、`stop`、`presence_penalty`、`frequency_penalty`、`seed`、`user`、`stream` 等）。
 
@@ -236,7 +372,7 @@ Content-Type: application/json
 > **纠正**：旧文档里的 `search_query` 和 `code_search_params: { num_to_return, min_embedding_score, min_rrf_score }` **不在这个 REST 请求体里**。REST `/v1/chat/completions` 是「裸转发 + 流式」，检索发生在 Answer Service 内部；能被外部调参的检索选项只存在于 GraphQL 侧（见 §5.9 的 `ThreadRunOptionsInput` / `CodeSearchParamsOverrideInput`）。
 > 另外 `min_rrf_score` 的真实类型是 `f64`（`Option<f64>`），不是文档里的 `-1.0` 这类带符号约定；`CodeSearchParams` 的五个可调项是 `min_embedding_score` / `min_bm25_score` / `min_rrf_score` / `num_to_return` / `num_to_score`。
 
-### Response（SSE）
+#### Response（SSE）
 
 帧格式由 axum 的 `Event::default().json_data(chunk)` 生成 —— **只有 `data:` 行，没有 `event:` 名**，每帧负载是一个 `ChatCompletionChunk`：
 
@@ -256,7 +392,7 @@ data: {"id":"chatcmpl-...","choices":[{"index":0,"delta":{"content":"使用"},"f
 | 中间出错 | `yield Err(...)` ⇒ SSE 流中断，无结构化错误帧 |
 | 埋点 | 请求进入即 `logger.log(user, Event::ChatCompletion {})`（**在流开始前**，且不记录内容） |
 
-### 状态码
+#### 状态码
 
 | 状态 | 触发 |
 |------|------|
@@ -270,7 +406,7 @@ data: {"id":"chatcmpl-...","choices":[{"index":0,"delta":{"content":"使用"},"f
 
 > 这是一处「文档契约 ≠ 实现」的真实缺口：**405/422 只存在于 OpenAPI 注解**。写集成测试时不要依赖它们；未配置 chat model 的实际表现是 501。
 
-### Chat 请求处理流程（服务端）
+#### Chat 请求处理流程（服务端）
 
 ```
 REST /v1/chat/completions            GraphQL createThreadRun（Answer Engine）
@@ -289,9 +425,9 @@ REST 路径本身**不做 RAG**；RAG 只发生在 `ee/tabby-webserver/src/servi
 
 ---
 
-## 5.4 `/v1/events` — Usage Events
+### 5.4 `/v1/events` — Usage Events
 
-### Endpoint
+#### Endpoint
 
 ```
 POST /v1/events?select_kind=line     # select_kind 是 QUERY 参数，不在 body 里
@@ -300,7 +436,7 @@ Content-Type: application/json
 
 处理函数 [crates/tabby/src/routes/events.rs](file:///Users/vincent/workspace/16_AI/tabby/crates/tabby/src/routes/events.rs) · `log_event` `+0`。
 
-### Request Body
+#### Request Body
 
 真实类型 [crates/tabby-common/src/api/event.rs](file:///Users/vincent/workspace/16_AI/tabby/crates/tabby-common/src/api/event.rs) · `LogEventRequest` `+0`，**只有 5 个字段**：
 
@@ -322,7 +458,7 @@ Content-Type: application/json
 | `view_id` | `Option<String>` | 可空 |
 | `elapsed` | `Option<u32>` | 可空，单位 ms |
 
-### Event Types
+#### Event Types
 
 `type` 的合法值**只有三个**（handler 用 `if / else if` 硬比较，其余一律 400）：
 
@@ -334,17 +470,17 @@ Content-Type: application/json
 
 > **纠正三处**：①没有 `completion_time` 这个 type，延迟信息靠 `select`/`dismiss` 携带的 `elapsed`；②没有 `model` / `language` / `file_path` / `timestamp` / `metadata` 字段 —— 时间戳由 `EventLogger::log` 内部用 `SystemTime` 生成毫秒 `ts`（同文件 `timestamp` `+0` + `LogEntry` `+0`），语言与文件路径在服务端补全时已随 `Event::Completion` 记录；③`select_kind` 在 **URL query** 上而不是 body 里，客户端很容易传错位置然后静默丢掉 `kind`。
 
-### 另两个不发 HTTP 的事件
+#### 另两个不发 HTTP 的事件
 
 `enum Event` 还有 `Completion { completion_id, language, prompt, segments, choices, user_agent, … }` 与 `ChatCompletion {}` 两个变体，由**服务端内部**记录（补全生成时 / chat 请求进入时），不通过 `/v1/events` 提交。`Event::Completion` 里包含完整 prompt —— 这是审计与 eval 复现的数据源，注意其敏感性。
 
-### Response
+#### Response
 
 只有状态码：200（三类合法事件）/ 400（未知 `type`）/ EE 下 401、429。**没有响应体**。
 
-## 5.5 `/v1/health` — Model Health Check
+### 5.5 `/v1/health` — Model Health Check
 
-### Endpoint
+#### Endpoint
 
 ```
 GET  /v1/health
@@ -353,7 +489,7 @@ POST /v1/health        # 同一 handler，两个 method 都注册了（兼容旧
 
 处理函数 [crates/tabby/src/routes/health.rs](file:///Users/vincent/workspace/16_AI/tabby/crates/tabby/src/routes/health.rs) · `health` `+0`；它返回的是 `api_router` 启动时构造好的**快照**，不是每次请求重新探测 —— 也就是说这个端点**永远不会**反映「模型此刻卡住了」，只反映配置与构建信息。
 
-### Response Body
+#### Response Body
 
 真实类型 [crates/tabby/src/services/health.rs](file:///Users/vincent/workspace/16_AI/tabby/crates/tabby/src/services/health.rs) · `HealthState` `+0`：
 
@@ -399,7 +535,7 @@ POST /v1/health        # 同一 handler，两个 method 都注册了（兼容旧
 > **纠正旧文档一整张表**：`state: "loading" | "ready" | "error"` **不存在**。当前 `HealthState` 里没有任何状态机字段，也没有 `error`、`fp16`、`rtn_quantized`、`fast_attention`、`context_length`、`parallelism`、`"arch": "cuda"`（`arch` 是 CPU 架构，GPU 后端在 `device`）这些键。
 > 连带的后果：**「模型加载中返回 503」这条常见说法也是错的** —— 见 §5.11。
 
-### 判活该怎么做
+#### 判活该怎么做
 
 由于 `/v1/health` 是配置快照，可用的判活信号只有：
 
@@ -410,9 +546,9 @@ POST /v1/health        # 同一 handler，两个 method 都注册了（兼容旧
 
 ---
 
-## 5.6 `/v1beta/models` — 支持的模型列表
+### 5.6 `/v1beta/models` — 支持的模型列表
 
-### Endpoint
+#### Endpoint
 
 ```
 GET /v1beta/models
@@ -420,7 +556,7 @@ GET /v1beta/models
 
 处理函数 [crates/tabby/src/routes/models.rs](file:///Users/vincent/workspace/16_AI/tabby/crates/tabby/src/routes/models.rs) · `models` `+0`，状态 `ModelInfo` `+0`（在 `api_router` 里由 `ModelInfo::from(config)` 一次性构造）。
 
-### Response Body
+#### Response Body
 
 ```json
 {
@@ -436,9 +572,9 @@ GET /v1beta/models
 
 ---
 
-## 5.7 `/v1beta/server_setting` — 服务端开关
+### 5.7 `/v1beta/server_setting` — 服务端开关
 
-### Endpoint
+#### Endpoint
 
 ```
 GET /v1beta/server_setting
@@ -461,9 +597,9 @@ GET /v1beta/server_setting
 
 ---
 
-## 5.8 Metrics Endpoint — `/metrics`
+### 5.8 Metrics Endpoint — `/metrics`
 
-### Endpoint
+#### Endpoint
 
 ```
 GET /metrics
@@ -471,7 +607,7 @@ GET /metrics
 
 注册点在 [crates/tabby/src/routes/mod.rs](file:///Users/vincent/workspace/16_AI/tabby/crates/tabby/src/routes/mod.rs) · `run_app` `+0`：`api` router 上挂 `PrometheusMetricLayer::pair()`，再把 `prometheus_handle` 作为 state 绑到 `/metrics`；handler 是 `crates/tabby/src/routes/metrics.rs` · `metrics` `+0`，内容就是 `handle.render()`。
 
-### 实际指标全集
+#### 实际指标全集
 
 **全仓没有任何自定义 `tabby_*` 指标**（已按 `register_counter` / `register_histogram` / `counter!` / `histogram!` 检索确认）。`/metrics` 暴露的全部是 `axum-prometheus 0.6.1` 默认层产生的四条：
 
@@ -487,7 +623,7 @@ GET /metrics
 > **纠正**：旧文档表里的 `tabby_completion_total`、`tabby_chat_total`、`tabby_completion_latency_seconds`、`tabby_event_accept_total`、`tabby_index_commit_size_bytes`、`tabby_db_connections_active` **六个指标名一个都不存在**，示例 Prometheus 文本也是虚构的。
 > 需要「接受率 / 视图数 / 语言维度」这类业务指标，唯一数据源是 §5.4 事件落到 `usage/` 目录后的 JSONL，或 EE 的分析接口（第十二章 / 第九章的 `dailyStats`）。`/metrics` 只有 HTTP 层指标。
 
-### 用途建议
+#### 用途建议
 
 | 想观测 | 用哪个指标 |
 |-------|-----------|
@@ -496,11 +632,11 @@ GET /metrics
 | 并发压力 | `axum_http_requests_pending{endpoint="/v1/completions"}` |
 | 是否被 429 限流 | `axum_http_requests_total{status="429"}` |
 
-## 5.9 GraphQL API (Enterprise Edition)
+### 5.9 GraphQL API (Enterprise Edition)
 
 路由全部注册在 [ee/tabby-webserver/src/routes/mod.rs](file:///Users/vincent/workspace/16_AI/tabby/ee/tabby-webserver/src/routes/mod.rs) · `create` `+0`，schema 由 `ee/tabby-schema/src/schema/mod.rs` · `create_schema` `+0` 构造（juniper `RootNode<Query, Mutation, Subscription>`）。
 
-### Endpoints
+#### Endpoints
 
 | 方法 + 路径 | handler | 用途 |
 |-----------|---------|------|
@@ -513,7 +649,7 @@ WS 子协议：`graphql-transport-ws`、`graphql-ws`（`subscriptions` `+0` 里�
 
 > **纠正**：**没有** `GET /graphql/schema` 这个路由。SDL 是**签入仓库的文件** [ee/tabby-schema/graphql/schema.graphql](file:///Users/vincent/workspace/16_AI/tabby/ee/tabby-schema/graphql/schema.graphql)，用 `make update-graphql-schema` 重新生成（实跑 `cargo run --package tabby-schema --example update-schema --features=schema-language`）。要拿最新 schema 请对 `/graphql` POST 一个标准 introspection 查询。
 
-### Authentication —— 与 REST 完全不同
+#### Authentication —— 与 REST 完全不同
 
 GraphQL **不走** §5.1.2 那套 `authorize_request` 门（那条只拦 `/v1/`、`/v1beta/`）。它自己建 context，见 `ee/tabby-webserver/src/routes/mod.rs` · `FromAuth::build` `+0`：
 
@@ -525,7 +661,7 @@ GraphQL **不走** §5.1.2 那套 `authorize_request` 门（那条只拦 `/v1/`�
 
 订阅的 token 传法又是第三种：`connection_init` 的 `payload.authorization`，且**必须带 `Bearer ` 前缀**（`subscriptions` `+0` 直接对该值调 `extract_bearer_token`）。
 
-### Response / Error Format
+#### Response / Error Format
 
 juniper 默认信封，这也是**全仓唯一**真实使用 `{ "data": ... }` 包装的地方：
 
@@ -538,7 +674,7 @@ juniper 默认信封，这也是**全仓唯一**真实使用 `{ "data": ... }` �
 
 > 旧文档 §5.1 把这套信封当成所有 REST JSON API 的统一格式 —— REST 侧没有它（见 §5.1.3）。
 
-### Schema 规模与根字段
+#### Schema 规模与根字段
 
 实测 `schema.graphql`（已用正则解析 `type Query/Mutation/Subscription` 三个块并与 Rust 侧 `#[graphql_object]` 提取结果交叉比对，两边一致）：
 
@@ -550,7 +686,7 @@ juniper 默认信封，这也是**全仓唯一**真实使用 `{ "data": ... }` �
 
 Subscription 全部 5 个：`createThreadAndRun`、`createThreadRun`、`createPageRun`、`createThreadToPageRun`、`createPageSectionRun`。
 
-### Query 示例 —— Users List
+#### Query 示例 —— Users List
 
 ```graphql
 query {
@@ -577,7 +713,7 @@ query {
 
 > **纠正**：旧示例里的 `role` **不是** User 的字段 —— 角色是 `isAdmin: Boolean!` + `isOwner: Boolean!` 两个布尔；`active` 存在、写法正确。
 
-### Query 示例 — Usage Stats
+#### Query 示例 — Usage Stats
 
 ```graphql
 query {
@@ -597,12 +733,12 @@ query {
 }
 ```
 
-签名与返回类型见 `ee/tabby-schema/src/schema/mod.rs` · `daily_stats` `+0`，元素类型 `ee/tabby-schema/src/schema/analytic.rs` · `CompletionStats` `+0`（6 个字段全列出）。语言枚举是 `analytic.rs` · `Language` `+0`（GraphQL 侧大写下划线：`RUST PYTHON JAVA KOTLIN JAVASCRIPT TYPESCRIPT GO RUBY CSHARP C CPP SOLIDITY ...`）。
+签名与返回类型见 `ee/tabby-schema/src/schema/mod.rs` · `daily_stats` `+0`，元素类型 `ee/tabby-schema/src/schema/analytic.rs` · `CompletionStats` `+0`（6 个字段全列出）。语言枚举是 `ee/tabby-schema/src/schema/analytic.rs` · `enum Language` `+0`（GraphQL 侧大写下划线：`RUST PYTHON JAVA KOTLIN JAVASCRIPT TYPESCRIPT GO RUBY CSHARP C CPP SOLIDITY ...`）。
 
 > **纠正**：旧示例的 `dailyStats(user:, since:, until:) { completion {...} chat {...} }` **参数名和返回结构都不对**。参数是 `start`/`end`/`users`/`languages`；返回是**扁平**的 `[CompletionStats!]!`，按 `(天, 语言)` 一行，没有嵌套的 `completion` / `chat` 分组。
 > chat 维度另有独立字段 `chatDailyStats` / `chatDailyStatsInPastYear`（返回类型不同），不要复用 `dailyStats`。
 
-### Mutation 示例 — Register User
+#### Mutation 示例 — Register User
 
 ```graphql
 mutation {
@@ -623,7 +759,7 @@ mutation {
 
 > **纠正**：①`register` 返回 `RegisterResponse`，只有 `accessToken` / `refreshToken` 两个字段，**不返回** `{id, name, email, role}`；②密码是 `password1` + `password2` 两个参数（服务端校验一致性），不存在单个 `password`；③`invitationCode` 可选，`name` 必填。
 
-### Subscription 示例 — Real-time Chat
+#### Subscription 示例 — Real-time Chat
 
 ```graphql
 subscription {
@@ -655,9 +791,9 @@ subscription {
 
 ---
 
-## 5.9.1 `/mcp/*` — MCP 代码搜索端点（协议层）
+### 5.9.1 `/mcp/*` — MCP 代码搜索端点（协议层）
 
-### 与 `/v1/*` 的本质区别
+#### 与 `/v1/*` 的本质区别
 
 `/mcp/*` **不是 Tabby 自有的 REST 接口**，而是 MCP（Model Context Protocol）协议的 Streamable HTTP 传输端点，供支持 MCP 的 AI 编码客户端（Claude Code、Cursor、Cline 等）直接挂载。它的请求/响应体是 JSON-RPC 2.0，与 `/v1/completions` 那套 OpenAI 兼容结构完全不同。
 
@@ -669,14 +805,14 @@ subscription {
 | 启用条件 | 始终挂载 | 必须设 `TABBY_MCP_TOKEN`，否则整段不挂 |
 | 方法 | GET/POST | GET（SSE 流）、POST（JSON-RPC）、DELETE（结束 session） |
 
-### 端点列表
+#### 端点列表
 
 | 路径 | 条件 | 说明 |
 |------|------|------|
 | `GET/POST/DELETE /mcp/{slug}` | 每个 repository 一个 | `slug` = `url_slug(repository.display_name())`，即 `name` 字段或 `git_url` 末段 |
 | `GET/POST/DELETE /mcp/all` | 仅当 repository 数 > 1 且无同名 slug 冲突 | 跨仓库扇出端点 |
 
-### 握手与调用示例
+#### 握手与调用示例
 
 ```bash
 # 1) initialize
@@ -708,11 +844,11 @@ curl -sN http://localhost:8080/mcp/my-repo \
 
 > `enable_json_response = false`：`initialize` 的响应保持为**开放的 SSE 流**，而不是一次性 JSON。若改成 `true`，session transport 会在响应后提前结束，真实客户端紧接着发的 `notifications/initialized` 会被 422 拒绝（`crates/tabby-mcp-server/src/lib.rs` · `endpoint+0` 有该注释）。
 
-### 可用工具
+#### 可用工具
 
 见 §3.8.1 与专题 [MCP 代码搜索服务](../topics/topic-mcp-server.md)。四个工具：`search_files`、`grep`、`read_file`、`semantic_search`（最后一个需 embedding 模型可用）。
 
-### 源码索引
+#### 源码索引
 
 - 路由装配：`crates/tabby-mcp-server/src/lib.rs` · `routes+0`
 - 单端点：`crates/tabby-mcp-server/src/lib.rs` · `endpoint+0`
@@ -721,9 +857,9 @@ curl -sN http://localhost:8080/mcp/my-repo \
 
 ---
 
-## 5.10 OpenAPI Spec & SDKs
+### 5.10 OpenAPI Spec & SDKs
 
-### 运行时端点
+#### 运行时端点
 
 注册在 [crates/tabby/src/serve.rs](file:///Users/vincent/workspace/16_AI/tabby/crates/tabby/src/serve.rs)：`SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", doc)`，并且 ui router 上有 `fallback` ⇒ **访问任意非 API 路径会 307 临时重定向到 `/swagger-ui`**（未启用 EE 管理界面时）。
 
@@ -734,7 +870,7 @@ curl -sN http://localhost:8080/mcp/my-repo \
 
 > **纠正**：旧文档写的 `GET /docs` 不存在；`/docs/json` 也不存在。
 
-### spec 由谁定义
+#### spec 由谁定义
 
 两份 `#[derive(OpenApi)]` 结构体合并：
 
@@ -746,7 +882,7 @@ curl -sN http://localhost:8080/mcp/my-repo \
 > **`/v1beta/models` 与 `/v1beta/chat/completions` 没登记进 `paths(...)`** ⇒ 它们是真实路由但不在 spec 里。别把 spec 当路由全集。
 > `ApiDoc` 的 info 块里声明的 license 是 **Apache 2.0**，与 README / 各 crate 头的 **MIT** 不一致 —— 已知文档冲突，见第十四章。
 
-### Ingestion API（EE，走 registration token）
+#### Ingestion API（EE，走 registration token）
 
 三个路由在 `create` `+0` 里被 `require_registration_token`（`ee/tabby-webserver/src/routes/mod.rs` · `require_registration_token` `+0`）保护 —— 用的是**注册 token**，不是用户 JWT：
 
@@ -769,7 +905,7 @@ curl -sN http://localhost:8080/mcp/my-repo \
 
 响应 `IngestionResponse` `+0`：`{ id, source, message }`。落库后的 sourceId 形态是 `ingestedSource:${source}`（结构体文档注释里写明的）。
 
-### SDK / 类型生成
+#### SDK / 类型生成
 
 ```bash
 # 1) 拉运行时 spec 生成 TS 类型（默认从 127.0.0.1:8080 取）
@@ -787,7 +923,7 @@ cd clients/tabby-openapi && npm run codegen
 
 ---
 
-## 5.11 Error Codes Reference
+### 5.11 Error Codes Reference
 
 | HTTP Status | 触发点 | 响应体 |
 |------------|--------|--------|
@@ -806,7 +942,12 @@ cd clients/tabby-openapi && npm run codegen
 
 ---
 
-## 源码索引（本章）
+
+---
+
+## 3. 验证、缺口与后续修改
+
+### 3.1 源码索引
 
 | 主题 | 文件 |
 |------|------|
@@ -830,7 +971,7 @@ cd clients/tabby-openapi && npm run codegen
 | OpenAPI 客户端与 codegen | `clients/tabby-openapi/{openapi.json,package.json,scripts/codegen.js,compatible/index.d.ts}` |
 | spec 落盘目标 | `Makefile`（`update-openapi-doc`、`update-graphql-schema`） |
 
-## 本篇纠正清单（相对旧版）
+### 3.3 纠正清单（相对旧版）
 
 | # | 旧版断言 | 实测结论 |
 |---|---------|---------|
@@ -859,3 +1000,12 @@ cd clients/tabby-openapi && npm run codegen
 
 
 
+
+
+### 3.2 缺口与后续修改
+
+- [ ] 未配模型时各端点的 501 分支只按源码确认，未做真机实测。
+- [ ] `/v1/events` 未知 type 返回 400 未做 HTTP 实测（需伪造 type 发一次）。
+- [ ] GraphQL 5 个 subscription 的 11 成员 union 未逐个实测（需真连 websocket）。
+- [ ] `/v1beta/models` 仅在配 HTTP `supported_models` 时非 null，未验证 `local` 模型路径的输出。
+- [ ] `/metrics` 的 4 个 `axum_http_*` 指标名与含义未在运行实例上逐项核对。

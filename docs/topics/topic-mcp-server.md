@@ -1,6 +1,6 @@
 # 专题：MCP 代码搜索服务（`tabby-mcp-server`）
 
-> **代码基准**：`adrian@3424897`（2026-12-13 核对）。相关文件：`crates/tabby-mcp-server/src/lib.rs`（711 行）、`crates/tabby-mcp-server/Cargo.toml`、`crates/tabby/src/serve.rs`、`crates/tabby-common/src/config.rs`。
+> **代码基准**：`adrian@7d7bf73`（2026-12-17 核对；相对 `3424897` 无源码改动，仅推进基准）。相关文件：`crates/tabby-mcp-server/src/lib.rs`（711 行）、`crates/tabby-mcp-server/Cargo.toml`、`crates/tabby/src/serve.rs`、`crates/tabby-common/src/config.rs`。
 > **范围**：讲清 Tabby 如何把 `config.toml` 里的每个 `[[repositories]]` 暴露成独立的 MCP（Model Context Protocol）代码搜索服务——启用条件、路径怎么来、四个工具各自做什么、返回体有什么预算、错误如何呈现，以及它和 EE 每小时建索引那条链路如何靠 `source_id` 对齐。**不覆盖**：`tabby serve` 的整体启动顺序（见 [serve 启动流程](topic-serve-startup.md)）、Tantivy 索引怎么建（见 [10-indexing-system](../sourceReader/10-indexing-system.md)）、MCP 协议本身的 JSON-RPC 规范。
 > **术语**：**MCP** = Model Context Protocol，一个让 AI 客户端（Claude Code、Cursor 等）挂载外部工具/数据源的开放协议；**slug** = 由仓库显示名派生的 URL 片段，决定 `/mcp/<slug>` 这个路径；**aggregate** = 多仓库时额外挂的 `/mcp/all` 扇出端点；**RRF** = Reciprocal Rank Fusion，把 embedding 召回与 BM25 两路排序融合成一个分数。
 
@@ -25,7 +25,7 @@
 
 ---
 
-## 1. 生产视角
+## 1. 生产视角：实际怎么用、会得到什么
 
 ### 1.1 谁会用它、怎么接进来
 
@@ -128,7 +128,7 @@ git_url = "git@github.com:acme/internal-tools.git"
 
 ---
 
-## 2. 开发视角
+## 2. 开发视角：当前代码怎样实现
 
 ### 2.1 实现地图
 
@@ -147,19 +147,27 @@ git_url = "git@github.com:acme/internal-tools.git"
 
 ### 2.2 装配链路
 
-```
-crates/tabby/src/serve.rs · run+0
-  ├─ 若 embedding 未启用 → warn!("Embedding service is disabled: MCP `semantic_search` is not available")
-  ├─ 若 config.repositories 为空 → warn!("No repositories configured: MCP code search endpoints are not mounted")
-  └─ routers.push(tabby_mcp_server::routes(config, code))
-        └─ routes+0
-             ├─ env::var("TABBY_MCP_TOKEN") 失败 → warn + 返回空 Router
-             ├─ for (index, repository) in config.repositories.iter().enumerate()
-             │     ├─ slug = url_slug(repository.display_name())
-             │     ├─ slug 已存在 → warn!("Skipped duplicated MCP endpoint name ...") + continue
-             │     ├─ Repo { name, root: repository.dir(), source_id: config_index_to_id(index) }
-             │     └─ router.merge(endpoint(&format!("/mcp/{slug}"), ...))
-             └─ 若 repos.len() > 1 且无 "all" 冲突 → merge(endpoint("/mcp/all", ...))
+```mermaid
+flowchart TB
+    RUN["crates/tabby/src/serve.rs · run+0"] --> G1{"embedding 已启用？"}
+    G1 -->|"否"| W1["warn(&quot;Embedding service is disabled: MCP semantic_search is not available&quot;)"]
+    G1 -->|"是"| G2{"config.repositories 非空？"}
+    G2 -->|"否"| W2["warn(&quot;No repositories configured: MCP code search endpoints are not mounted&quot;)"]
+    G2 -->|"是"| PUSH["routers.push(tabby_mcp_server::routes(config, code))"]
+
+    PUSH --> RT["routes+0"]
+    RT --> T1{"env::var(&quot;TABBY_MCP_TOKEN&quot;) 成功？"}
+    T1 -->|"失败"| T1W["warn + 返回空 Router"]
+    T1 -->|"成功"| LOOP["for (index, repository) in config.repositories.iter().enumerate()"]
+
+    LOOP --> SLUG["slug = url_slug(repository.display_name())"]
+    SLUG --> DUP{"slug 已存在？"}
+    DUP -->|"是"| DUPW["warn(&quot;Skipped duplicated MCP endpoint name ...&quot;) + continue"]
+    DUP -->|"否"| REPO["Repo { name, root: repository.dir(), source_id: config_index_to_id(index) }"]
+    REPO --> MERGE["router.merge(endpoint(&quot;/mcp/&lt;slug&gt;&quot;, ...))"]
+
+    MERGE --> ALL{"repos.len() &gt; 1 且无 &quot;all&quot; 冲突？"}
+    ALL -->|"是"| ALLM["merge(endpoint(&quot;/mcp/all&quot;, ...))"]
 ```
 
 ### 2.3 `endpoint()` 里的关键配置
@@ -258,19 +266,19 @@ curl -sN http://localhost:8080/mcp/all -X POST \
 
 ---
 
-## 3. 证据、缺口与源码索引
+## 3. 验证、缺口与后续修改
 
-### 3.1 已核实
+### 3.1 代码回核记录
 
-- `routes+0` 的 token 缺失分支、slug 去重、aggregate 挂载条件：读 `lib.rs` 第 68–114 行。
-- `require_token+0` 的 `format!("Bearer {token}")` 与 `(StatusCode::UNAUTHORIZED, "Missing or invalid bearer token")`：第 147–164 行。
-- `server_details+0` 的 `protocol_version: ProtocolVersion::V2025_11_25.into()`：第 209 行。
-- 四个工具的常量与分支：`search_files` 第 349–381 行、`grep` 第 383–437 行、`read_file` 第 439–479 行、`semantic_search` 第 481–578 行。
-- `source_id` 的 `Occur::Must` 过滤：`crates/tabby-common/src/index/code/mod.rs` 第 66–80 行。
-- `config_index_to_id` 与 EE 侧调用：`crates/tabby-common/src/config.rs` 第 140 行、`ee/tabby-webserver/src/service/background_job/git.rs` 第 67 行。
-- `rust-mcp-axum 1.0.2` 的 `streamable_http_routes::routes` 同时注册 GET/POST/DELETE：读 `~/.cargo/registry/src/index.crates.io-*/rust-mcp-axum-1.0.2/src/routes/streamable_http_routes.rs` 第 18–25 行。
+- `routes+0` 的 token 缺失分支、slug 去重、aggregate 挂载条件：读 `crates/tabby-mcp-server/src/lib.rs` · `routes` `+0`。
+- `require_token+0` 的 `format!("Bearer {token}")` 与 `(StatusCode::UNAUTHORIZED, "Missing or invalid bearer token")`：`crates/tabby-mcp-server/src/lib.rs` · `require_token` `+0`。
+- `server_details+0` 的 `protocol_version: ProtocolVersion::V2025_11_25.into()`：`crates/tabby-mcp-server/src/lib.rs` · `server_details` `+0`。
+- 四个工具的常量与分支：`crates/tabby-mcp-server/src/lib.rs` · `search_files` `+0` / `grep` `+0` / `read_file` `+0` / `semantic_search` `+0`。
+- `source_id` 的 `Occur::Must` 过滤：`crates/tabby-common/src/index/code/mod.rs` · `code_search_query` `+1`（`Occur::Must` 的四个 query 在 `+8`～`+31`）。
+- `config_index_to_id` 与 EE 侧调用：`crates/tabby-common/src/config.rs` · `config_index_to_id` `+0`、调用点在 `ee/tabby-webserver/src/service/background_job/git.rs` · `Job` 实现体的 `+18` 处（`CodeRepository::new(..., &config_index_to_id(index), ...)`）。
+- `rust-mcp-axum 1.0.2` 的 `streamable_http_routes::routes` 同时注册 GET/POST/DELETE：读依赖 crate 源码 `rust-mcp-axum-1.0.2/src/routes/streamable_http_routes.rs` 的 `routes` 函数（crates.io 注册表，不在本仓库内）。
 
-### 3.2 未实测（`[待运行验证]`）
+### 3.2 已知缺口与待验证事项
 
 - 真实客户端（Claude Code / Cursor）握手是否一次成功、`Mcp-Session-Id` 的生命周期行为。
 - `semantic_search` 在真实索引上的返回质量与 `rrf`/`bm25`/`embedding` 三个分值的实际量级。

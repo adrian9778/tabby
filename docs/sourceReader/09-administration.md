@@ -1,652 +1,324 @@
 # 第九章：系统管理
 
-## 9.1 User Management
+> 代码基准：`adrian@7d7bf73`（2026-12-16，工作区含未提交改动）。
+> 范围：用户管理、认证 SSO、RBAC、License、文档摄入、代码仓库集成、SMTP、服务器设置、用量分析、Web 页面/Thread、通知。
+> 不覆盖：索引写入管道（见第十章）、模型提供商配置（见 06）、部署与二进制（见 08）。
 
-### User Roles
+---
 
-库里**没有 `role` 列 / `Role` 枚举**：`ee/tabby-db/src/users.rs` · `UserDAO` 存的是 `is_admin: bool`（同表还有 `active`、`auth_token`、`password_encrypted`）。GraphQL 侧 `ee/tabby-schema/src/schema/auth.rs` · `struct UserSecured` +187 暴露 `isAdmin` / `isOwner` / `active` / `isSsoUser` / `isPasswordSet`；改权限的 mutation 是 `updateUserRole(id:, isAdmin:)`。
+## 0. 结论速览
 
-| 身份 | 权限范围 |
-|------|---------|
-| `isAdmin = true` | 全量管理权限: users, settings, license, analytics；`check_admin` 放行的 GraphQL resolver |
-| `isAdmin = false` | 使用 API / IDE 扩展; 聊天; 查看自己的 events/analytics |
-| `isOwner` | 首个注册的管理员（`auth_token` 型访问在 license 失效时只有 owner 还能用，见 `ee/tabby-webserver/src/service/mod.rs` · `authorize_request`） |
+### 0.1 一句话说清
 
-### User Operations (GraphQL)
+本章讲 Tabby 的管理面：管理员通过 `POST /graphql` 管理用户、登录方式（密码 / OAuth / LDAP）、按用户组做读权限、上传 License、配置 SMTP 与服务器设置、推送待索引正文、接入 Git 仓库与第三方集成、查看用量，以及 Answer Engine 产生的页面与会话。所有管理操作都是 GraphQL Query / Mutation / Subscription，没有独立的 REST 管理接口；除文档推送走 `POST /v1beta/ingestion` 外，管理面全部落在 Admin UI 背后那一个端点。
+
+### 0.2 关键结论表
+
+| # | 结论 | 说明 |
+|---|------|------|
+| 1 | 用户表**没有 `role` 列**，只有 `is_admin: bool` | `ee/tabby-db/src/users.rs` · `struct UserDAO` `+0`；GraphQL 侧暴露 `isAdmin` |
+| 2 | **不存在 `deleteUser`**，停用用户只能 `updateUserActive(id:, active:false)` | `ee/tabby-schema/src/schema/mod.rs` · `impl Mutation` · `update_user_active` `+0` |
+| 3 | 授权维度**只有**「某 source_id 对某用户组可读」 | 真实 API 名是 `grantSourceIdReadAccess` / `revokeSourceIdReadAccess` / `sourceIdAccessPolicies`，无 `grantAccessPolicy` |
+| 4 | 自助注册是**双条件同时满足**才放开，不是「默认关闭」 | SMTP 已配置 **且** `allowed_register_domain_list` 非空；`ee/tabby-webserver/src/service/auth.rs` · `impl AuthenticationService` · `allow_self_signup` `+0` |
+| 5 | Access token **30 分钟**、Refresh token **7 天** | `JWT_DEFAULT_EXP = 30 * 60`（lazy_static）；refresh SQL 写死 `+7 days` |
+| 6 | License 三档 **Community / Team / Enterprise**（座位 5 / 50 / 无限） | `ee/tabby-schema/src/schema/license.rs` · `enum LicenseType` `+0`；无 Free/Pro |
+| 7 | License 是 **JWT（RS512）**，不是 PEM 文件 | `ee/tabby-webserver/src/service/license.rs` · `validate_license` `+0`；`iss == "tabbyml.com"` |
+| 8 | License 校验**完全离线、每天一次**，Community 档跳过 | `ee/tabby-webserver/src/service/background_job/license_check.rs` · `impl LicenseCheckJob` · `cron` `+0`；无任何激活服务器 HTTP 调用 |
+| 9 | **不存在 `createPage`**，页面由 `createPageRun` 订阅产生 | `ee/tabby-schema/src/schema/mod.rs` · `impl Subscription` · `create_page_run` `+0`；页面 mutation 只有 updatePageTitle / updatePageContent / updatePageSectionTitle / updatePageSectionContent / deletePage / deletePageSection |
+| 10 | **无 Redis**；本项目**没有 `metal` feature** | 全仓唯一 Redis 命中是爬虫种子 URL；`crates/tabby/Cargo.toml` 只有 cuda/rocm/vulkan |
+| 11 | OAuth 凭据与 LDAP 凭据都是**单行表** | `oauth_credential`、`ldap_credential`；OIDC 只支持 OpenID Connect，**不涉及 SAML** |
+| 12 | 26 张业务表、49 组迁移（0001→0050 缺 0032）、167 个 pub fn、23 个 ServiceLocator 访问器 | 已核实底账（见 `REWRITE-SPEC.md` §4） |
+
+**适用范围**：单机 / 自托管 Tabby 的管理员运维。**不做什么**：不覆盖索引写入管道（见第十章）、不覆盖模型 / LLM 提供商（见 06）、不覆盖部署拓扑与二进制（见 08）。
+
+---
+
+## 1. 生产视角：实际怎么用、会得到什么
+
+### 1.1 真实入口
+
+所有管理操作都走同一个 HTTP 端点：
+
+```bash
+# GraphQL 端点（自托管默认 8080）
+curl -s http://localhost:8080/graphql \
+  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <access-token>' \
+  -d '{"query":"query { me { email isAdmin isOwner active isSsoUser isPasswordSet } }"}'
+```
+
+浏览器入口是 Admin UI（`/settings` 下的 `team` / `sso` / `access` / `license` / `email` / `general` / `providers` / `integration` / `analytics` 等页面），所有页面最终落到上述 GraphQL。REST 侧只有一处与本章相关：`POST /v1beta/ingestion` 用于推送待索引正文（见 §2.7）。
+
+### 1.2 前置条件
+
+| 前置条件 | 说明 |
+|---------|------|
+| 系统已初始化 | 首个管理员由 `register` 建立；未初始化时 `serverInfo.isAdminInitialized == false` |
+| 管理员身份 | 除 `me` / `serverInfo` / `testModelConnection` 外，几乎所有管理 Query / Mutation 都被 `check_admin` 门控 |
+| License 档位 | OAuth / LDAP / 安全设置被 `check_license(&[Enterprise])` 硬门控；Community 档只能做基础用户管理 |
+| 网络可达 | OAuth 回调地址、LDAP 主机、SMTP 主机、Git 仓库地址必须从服务器可达 |
+| 邮件 | 邀请码、自助注册、找回密码都依赖 SMTP；`sendTestEmail` 是唯一的连通性探针 |
+
+### 1.3 用户看到什么（输出样例）
 
 ```graphql
-# List all users (paginated with Relay cursor)
-# ee/tabby-schema/src/schema/mod.rs · users +0
+# 用户列表（Relay 分页；isAdmin 是 Boolean 而非 role 枚举）
 query {
   users(first: 20, after: null) {
     edges {
-      node {
-        id
-        email
-        name
-        isAdmin     # Boolean —— 不是 role 枚举
-        isOwner
-        active      # true | false (disabled account)
-        isSsoUser
-        createdAt
-      }
+      node { id email name isAdmin isOwner active isSsoUser createdAt }
       cursor
     }
     pageInfo { hasNextPage endCursor }
   }
 }
-
-# Create invitation link —— 返回值是邀请记录的 ID，不是 token
-mutation {
-  createInvitation(email: "newuser@example.com")
-}
-
-# Enable/disable user（**没有** toggleUserActive）
-mutation {
-  updateUserActive(id: "user-uuid", active: false)
-}
-
-# 改名 / 改权限
-mutation { updateUserName(id: "user-uuid", name: "New Name") }
-mutation { updateUserRole(id: "user-uuid", isAdmin: true) }
-
-# 注意：**不存在 deleteUser** —— 只能 updateUserActive(id:, active: false) 停用
 ```
 
-### Registration Flow
-
-| 步骤 | 操作 | API |
-|------|------|-----|
-| 1. Admin 注册 | 系统未初始化时注册首个管理员 | `POST /graphql` → mutation `register(email:, password1:, password2:, name:)`（**没有** `password:` 单参数，必须给两次密码） |
-| 2. Generate token | 读取注册 token（用于确认系统是否已初始化） | Query `registrationToken`；配合 Query `serverInfo` 的 `isAdminInitialized` 判断 |
-| 3. Invite users | 生成邀请记录，再邮件发出 | Mutation `createInvitation(email:)`（返回邀请 ID）+ Mutation `requestInvitationEmail(email:)` |
-| 4. User signup | 新用户带邀请 code 完成注册 | `POST /graphql` → mutation `register(email:, password1:, password2:, name:, invitationCode:)` |
-| 5. 自助注册开关 | 不是「注册页默认关闭」，而是**双条件同时满足才放开**：SMTP 已配置 **且** `securitySetting.allowedRegisterDomainList` 非空 | 见 `ee/tabby-webserver/src/service/auth.rs` · `allow_self_signup` +0；域名列表在 `/settings/general` 里改 |
-
-密码重置走 `generateResetPasswordUrl(id:)` / `requestPasswordResetEmail(email:)` 两个 mutation，落地到 `ee/tabby-ui/app/auth/reset-password` 页面，再用 `passwordReset(input: PasswordResetInput)` 提交（`input` 里是 `code` + `password1` + `password2`，**不是** `token` + `password`）。
-
----
-
-## 9.2 Authentication & SSO
-
-### Supported Auth Methods
-
-| Method | EE Component | Config Location |
-|--------|-------------|-----------------|
-| **Password** (built-in) | `ee/tabby-webserver/src/service/auth.rs` | `/settings/team` |
-| **GitHub OAuth2** | `ee/tabby-webserver/src/oauth/github.rs` | `/settings/sso` |
-| **GitLab OAuth2** | `ee/tabby-webserver/src/oauth/gitlab.rs` | `/settings/sso` |
-| **Google OAuth2** | `ee/tabby-webserver/src/oauth/google.rs` | `/settings/sso` |
-| **OIDC (OpenID Connect)** | `ee/tabby-webserver/src/oauth/oidc.rs` | `/settings/sso` |
-| **LDAP** | `ee/tabby-webserver/src/ldap.rs` | `/settings/sso/detail/ldap` |
-
-四个 provider 与 `mod.rs` 同在 `ee/tabby-webserver/src/oauth/`（`src/` 这一段不能省，`ee/tabby-webserver/oauth/` 这个目录不存在）；OAuth 凭据本身存在 `ee/tabby-db/src/oauth_credential.rs` 的 `oauth_credential` 表，LDAP 凭据存在 `ee/tabby-db/src/ldap_credential.rs` 的 `ldap_credential` 单行表。OIDC 只支持 OpenID Connect，**不涉及 SAML**。
-
-### OAuth / LDAP Configuration (GraphQL)
+License 查询样例（字段名以 `LicenseInfo` 为准）：
 
 ```graphql
-# 配置 GitHub OAuth —— 只有 updateOauthCredential，不存在 createOauthCredential / deleteOauthCredential 中的 create
-# 且该 mutation 被 check_license(&[LicenseType::Enterprise]) 硬门控
-mutation {
-  updateOauthCredential(input: {
-    provider: GITHUB
-    clientId: "your-github-oauth-client-id"
-    clientSecret: "your-github-oauth-secret"
-    configUrl: "https://tabby.yourcompany.com"   # 可选：自定义 authorize/token endpoint
-    configScopes: "read:user user:email"         # 可选
-  })
-}
-
-# 查询回调地址（配 OAuth 应用时用这个，别手拼）
-query { oauthCallbackUrl(provider: GITHUB) }
-
-# Enable LDAP —— mutation 叫 updateLdapCredential，input 是 UpdateLdapCredentialInput
-# 同样需要 Enterprise license；配套还有 testLdapConnection / deleteLdapCredential / tokenAuthLdap
-mutation {
-  updateLdapCredential(input: {
-    host: "ldap.yourcompany.com"
-    port: 389
-    bindDn: "cn=admin,dc=yourcompany,dc=com"
-    bindPassword: "ldap-admin-password"
-    baseDn: "ou=users,dc=yourcompany,dc=com"      # 不是 searchBase
-    userFilter: "(uid=%s)"                        # 不是 searchFilter，且要求括号完整
-    encryption: NONE                              # LdapEncryptionKind
-    skipTlsVerify: false
-    emailAttribute: "mail"                        # 必填
-    nameAttribute: "cn"                           # 可选
-  })
-}
-```
-
-字段定义见 `ee/tabby-schema/src/schema/auth.rs` · `struct UpdateOAuthCredentialInput` +386 / `struct UpdateLdapCredentialInput` +412；LDAP 登录走 `tokenAuthLdap(userId:, password:)`。
-
-### JWT Token Lifecycle
-
-| 事件 | TTL | Refresh |
-|------|-----|---------|
-| Access Token (JWT) | **30 分钟**（`Module:ee/tabby-webserver/src/jwt.rs` · `JWT_DEFAULT_EXP = 30 * 60`） | Mutation `refreshToken` |
-| Refresh Token | **7 天**（`ee/tabby-db/src/refresh_tokens.rs` · `create_refresh_token` +0，SQL 里写死 `datetime('now', '+7 days')`） | 存 `refresh_tokens` 表，`renew_refresh_token` 顺延 |
-
-JWT 密钥来自 `TABBY_WEBSERVER_JWT_TOKEN_SECRET`，未设置时进程内随机生成（重启即失效）；过期清理由同文件 · `delete_expired_token` +0 负责。
-
----
-
-## 9.3 Access Control & RBAC
-
-### Access Policy Model
-
-真实的授权维度**只有一个**：某个 `source_id`（代码 / 文档 / Page 的检索源标识）对某个**用户组**可读。
-
-```
-UserGroup ──grantSourceIdReadAccess──▶ source_id（Repository / IngestedDoc / Page 的检索源）
-    ▲                                        │
-    │            revokeSourceIdReadAccess    ▼
-    └────────────────────────────────────────┘
-
-User ──upsertUserGroupMembership(isGroupAdmin)──▶ UserGroup
-```
-
-没有 `resource_type` / `resource_id` / `allowed` 这三样东西，也**不存在** `grantAccessPolicy` / `revokeAccessPolicy` / `accessPolicies` 这一组 API —— 它们对应的真实名字是 `grantSourceIdReadAccess` / `revokeSourceIdReadAccess` / `sourceIdAccessPolicies`（定义在 `ee/tabby-schema/src/schema/mod.rs` 的 Mutation / Query impl 里，服务实现 `ee/tabby-webserver/src/service/access_policy.rs`）。
-
-### Key Tables
-
-| Table | Columns |
-|-------|---------|
-| `source_id_read_access_policies` | id, source_id, user_group_id, created_at, updated_at（`(source_id, user_group_id)` 唯一） |
-| `user_groups` | id, name, created_at, updated_at（**没有** description） |
-| `user_group_memberships` | id, user_id, user_group_id, is_group_admin, created_at, updated_at |
-
-三张表都由 `ee/tabby-db/migrations/0038_add-access-control-tables.up.sql` 建，DAO 在 `ee/tabby-db/src/access_policy.rs` 与 `ee/tabby-db/src/user_groups.rs`。
-
-### RBAC Operations
-
-```graphql
-# Create user group —— 入参是 input 对象；name 只能小写字母开头、2~20 字符
-mutation {
-  createUserGroup(input: { name: "engineering" })
-}
-
-# Add / update member（**没有** addUserToGroup）
-mutation {
-  upsertUserGroupMembership(input: {
-    userGroupId: "<group-id>"
-    userId: "<user-id>"
-    isGroupAdmin: false
-  })
-}
-
-mutation { deleteUserGroupMembership(userGroupId: "<group-id>", userId: "<user-id>") }
-
-# Grant read access on one source id to one group
-mutation {
-  grantSourceIdReadAccess(sourceId: "git:1", userGroupId: "<group-id>")
-}
-
-# List which groups can read a given source id —— 不是 Relay connection，直接返回对象
-query {
-  sourceIdAccessPolicies(sourceId: "git:1") {
-    sourceId
-    read {
-      id
-      name
-      members { user { name email } isGroupAdmin }
-    }
-  }
-}
-
-query { userGroups { id name createdAt members { user { id } isGroupAdmin } } }
-```
-
----
-
-## 9.4 License Management
-
-### License Tiers
-
-档位就是 `ee/tabby-schema/src/schema/license.rs` · `enum LicenseType` 的三个变体，**没有 Free / Pro**：
-
-| Tier | 席位 | 管理员数 | 说明 |
-|------|------|---------|------|
-| **Community** | `min(seats, 5)` | 最多 1 | 未上传 license 时 `LicenseService::read` 返回的默认档 |
-| **Team** | `min(seats, 50)` | 最多 3 | 需有效 license |
-| **Enterprise** | license 里的 `seats` 原值 | 不限 | 唯一被 `check_license` 硬门控的档：`updateOauthCredential` `testLdapConnection` `updateLdapCredential` `updateSecuritySetting` |
-
-另有 `enum LicenseStatus`（`Ok` / `Expired` / `SeatsExceeded`）与 `enum LicenseFeature`（目前只有 `CustomLogo`）。
-
-### License Operations
-
-license **是一串 JWT**，不是 PEM 文件：`ee/tabby-webserver/src/service/license.rs` · `validate_license` 用 `RS512` + `Algorithm` 校验，公钥来自仓库内 `ee/tabby-webserver/keys/license.key.pub`，并要求 `iss == "tabbyml.com"`、必填 claims `exp/iat/sub/iss`。
-
-```graphql
-# 上传 license（入参是 JWT 字符串；mutation 只回 true/false）
-mutation { uploadLicense(license: "<jwt-token>") }
-
-# 清空 license，回落 Community
-mutation { resetLicense }
-
-# Check current license —— 字段名以 LicenseInfo 为准
 query {
   license {
-    type            # LicenseType 枚举：COMMUNITY | TEAM | ENTERPRISE（不是 tier）
-    status          # Ok | Expired | SeatsExceeded（不是 valid 布尔）
-    seats           # 不是 maxUsers
+    type          # COMMUNITY | TEAM | ENTERPRISE
+    status        # Ok | Expired | SeatsExceeded
+    seats         # 不是 maxUsers
     seatsUsed
     issuedAt
     expiresAt
-    features        # [LicenseFeature]，目前只有 CUSTOM_LOGO
+    features      # [CUSTOM_LOGO]
   }
 }
 ```
 
-`uploadLicense` 会先算 `count_active_users()`，状态不是 `Ok` 就直接 `bail!`（"License is expired" / "License doesn't contain sufficient number of seats"），**不会写库**；demo 模式（`is_demo_mode()`）下禁止修改 license。
+### 1.4 常见操作路径（表格）
 
-### License Validation Job
+每个操作都给出 GraphQL 名与源码位置。Q=query，M=mutation，S=subscription。
 
-- **频率**: **Daily**，不是 Hourly。链路是 `ee/tabby-webserver/src/service/background_job/mod.rs` · `start` 里的 `@daily` `CronStream` → `BackgroundJobEvent::Daily` → `daily.rs` · `DailyJob::run` → `LicenseCheckJob::cron`（`license_check.rs` · `LicenseCheckJob` 的 `NAME = "license_check"`）
-- **动作**: **完全离线**——`license_service.read()` 解析本地存的 JWT 并比对 `expires_at`；代码里没有任何访问 TabbyML 激活服务器的 HTTP 调用
-- **行为**: `Community` 档直接 `return Ok(())` 跳过；其余档在 `0 < expire_in_days < 7` 时调用 `notification_service.create(NotificationRecipient::Admin, ...)` 给管理员发一条到期提醒
-- **过期后果**: 不是「自动降级到 Free」。`status` 变成 `Expired` 后 `ensure_valid_license` 让需要 license 的操作报 `CoreError::InvalidLicense`；`serverInfo` 也会因 license 无效而只允许 owner 的 auth token 访问 `/v1/*`（`ee/tabby-webserver/src/service/mod.rs` · `authorize_request`）
+| 管理任务 | 入口 | API | 源码位置 |
+|---------|------|-----|---------|
+| 用户注册 | 自助 / 邀请 | M `register` | `ee/tabby-schema/src/schema/mod.rs` · `impl Mutation` · `register` `+0` |
+| 邀请码 | Admin → Users | M `createInvitation` / `deleteInvitation` / `requestInvitationEmail`；Q `invitations` | `impl Mutation` · `create_invitation` / `delete_invitation` / `request_invitation_email` `+0` |
+| 停用 / 角色 / 资料 | Admin → Users | M `updateUserActive` / `updateUserRole` / `updateUserName` / `resetUserAuthToken` / `logoutAllSessions` | `impl Mutation` · `update_user_active` / `update_user_role` / `update_user_name` / `reset_user_auth_token` / `logout_all_sessions` `+0` |
+| 找回密码 | 登录页 | M `passwordReset` / `requestPasswordResetEmail` / `generateResetPasswordUrl` | `impl Mutation` · `password_reset` / `request_password_reset_email` / `generate_reset_password_url` `+0` |
+| SSO/OAuth 配置 | Admin → SSO | Q `authProviders` / `oauthCredential` / `oauthCallbackUrl`；M `updateOauthCredential` / `deleteOauthCredential` | `impl Mutation` · `update_oauth_credential` / `delete_oauth_credential` `+0` |
+| LDAP 配置 | Admin → SSO | Q `ldapCredential`；M `updateLdapCredential` / `deleteLdapCredential` / `testLdapConnection` | `impl Mutation` · `update_ldap_credential` / `delete_ldap_credential` / `test_ldap_connection` `+0` |
+| 用户组 / 访问策略 | Admin → Access Control | M `createUserGroup` / `deleteUserGroup` / `upsertUserGroupMembership` / `deleteUserGroupMembership` / `grantSourceIdReadAccess` / `revokeSourceIdReadAccess`；Q `userGroups` / `sourceIdAccessPolicies` | `impl Mutation` · `create_user_group` / `delete_user_group` / `upsert_user_group_membership` / `delete_user_group_membership` / `grant_source_id_read_access` / `revoke_source_id_read_access` `+0` |
+| License 管理 | Admin → License | Q `license`；M `uploadLicense` / `resetLicense` | `impl Mutation` · `upload_license` / `reset_license` `+0` |
+| Email / SMTP | Admin → Email | Q `emailSetting`；M `updateEmailSetting` / `deleteEmailSetting` / `sendTestEmail` | `impl Mutation` · `update_email_setting` / `delete_email_setting` / `send_test_email` `+0` |
+| 安全 / 网络 / 品牌设置 | Admin → Settings | M `updateSecuritySetting` / `updateNetworkSetting` / `updateBrandingSetting`；Q `securitySetting` / `networkSetting` / `brandingSetting` | `impl Mutation` · `update_security_setting` / `update_network_setting` / `update_branding_setting` `+0` |
+| Git 仓库 | Admin → Repositories | M `createGitRepository` / `updateGitRepository` / `deleteGitRepository` / `triggerJobRun`；Q `gitRepositories` | `impl Mutation` · `create_git_repository` / `update_git_repository` / `delete_git_repository` / `trigger_job_run` `+0` |
+| 第三方集成 | Admin → Integration | M `createIntegration` / `updateIntegration` / `deleteIntegration` / `updateIntegratedRepositoryActive` / `updateIntegratedRepositoryRefs`；Q `integrations` / `integratedRepositories` | `impl Mutation` · `create_integration` / `update_integration` / `delete_integration` / `update_integrated_repository_active` / `update_integrated_repository_refs` `+0` |
+| 自定义文档 | Admin → Documents | M `createCustomDocument` / `deleteCustomDocument` / `setPresetDocumentActive`；Q `customWebDocuments` / `presetWebDocuments` | `impl Mutation` · `create_custom_document` / `delete_custom_document` / `set_preset_document_active` `+0` |
+| 文档推送 | REST | `POST /v1beta/ingestion`；Q `ingestionStatus` | `ee/tabby-webserver/src/service/ingestion.rs` · `impl IngestionService` · `stats` `+0` |
+| 用量分析 | Admin → Analytics | Q `dailyStats` / `chatDailyStats` / `userEvents` | `impl Query` · `daily_stats` / `chat_daily_stats` / `user_events` `+0` |
+| Web 页面 | Web UI → Pages | Q `pages`；M `updatePageTitle` / `updatePageContent` / `updatePageSectionTitle` / `updatePageSectionContent` / `deletePage` / `deletePageSection`；S `createPageRun`（**无 `createPage`**） | `impl Mutation` · `update_page_title` / `update_page_content` / `update_page_section_title` / `update_page_section_content` / `delete_page` / `delete_page_section` `+0` |
+| Chat 会话 | Chat Panel | Q `threads` / `myThreads`；M `deleteThreadMessagePair` / `setThreadPersisted`；S `createThreadRun` | `impl Mutation` · `delete_thread_message_pair` / `set_thread_persisted` `+0` |
+| 通知 | 通知铃铛 | Q `notifications`；M `markNotificationsRead`（**复数**） | `impl Mutation` · `mark_notifications_read` `+0` |
+
+### 1.5 生产流程图
+
+```mermaid
+flowchart TD
+    A[管理员登录 /graphql] --> B{check_admin 通过?}
+    B -- 否 --> X1[CoreError::Forbidden]
+    B -- 是 --> C[进入 Admin UI 对应页面]
+    C --> D1[用户管理]
+    C --> D2[SSO/LDAP 配置]
+    C --> D3[License 上传/查看]
+    C --> D4[SMTP 配置]
+    C --> D5[Git 仓库 / 集成]
+    C --> D6[文档摄入]
+    C --> D7[用量分析]
+    C --> D8[Web 页面/会话]
+
+    D1 --> E1[users / updateUserActive / updateUserRole]
+    D2 --> E2[updateOauthCredential / updateLdapCredential]
+    D3 --> E3[uploadLicense / resetLicense]
+    D4 --> E4[updateEmailSetting / sendTestEmail]
+    D5 --> E5[createGitRepository / createIntegration / triggerJobRun]
+    D6 --> E6[createCustomDocument / ingestionStatus]
+    D7 --> E7[dailyStats / userEvents]
+    D8 --> E8[pages / threads / createPageRun]
+
+    E3 --> F1{License 档位}
+    F1 -- Community --> G1[仅基础用户管理]
+    F1 -- Team/Enterprise --> G2[可配置 OAuth/LDAP/安全设置]
+```
 
 ---
 
-## 9.5 Custom Documents & Ingestion
+## 2. 开发视角：当前代码怎样实现
 
-### Document Types
+### 2.1 实现地图（源码映射表）
 
-| Type | Source | 索引方式 |
-|------|--------|---------|
-| **Preset / Custom Web Documents** | URL → `WebCrawlerJob` 抓取（`crates/tabby-crawler/`，含 `llms_txt_parser.rs`） | 爬完直接写 Tantivy |
-| **Ingested Documents**（REST 推送正文） | `POST /v1beta/ingestion`（`ee/tabby-webserver/src/routes/ingestion.rs`） | 先落 `ingested_documents` 表，再由 `SyncIngestionIndexJob` 索引 |
-| **Web Pages** | 由会话 / `createPageRun` 生成，页面自身也可挂 source_id 被爬 | `IndexPagesJob` |
-| **GitHub/GitLab PRs & Issues** | Third-party integration | `third_party_integration` 下的 pulls / issues 同步任务 |
-
-### Ingestion Process
-
-两条不同的链路，不要混：
-
-```
-(A) 文档推送（ingestion）—— 正文由调用方给，服务器不抓取
-POST /v1beta/ingestion  IngestionRequest { source, id, title, body, link, ttl }
-    → 写入 ingested_documents 表，status = PENDING
-    → CronStream "*/10 * * * * *"（每 10 秒）调度 SyncIngestionIndexJob
-      （ee/tabby-webserver/src/service/background_job/index_ingestion.rs，NAME = "ingestion_index_sync"）
-    → tabby_index 的 StructuredDocIndexer 写 Tantivy
-    → status 更新为 INDEXED（失败则 FAILED）
-
-(B) URL 抓取（web crawler）—— 只给 URL
-createCustomDocument(name:, url:) / 启用 preset 文档
-    → ee/tabby-webserver/src/service/web_documents.rs · create_custom_web_document
-    → job_service.trigger(BackgroundJobEvent::WebCrawler(WebCrawlerJob::new(source_id, url, url_prefix)))
-    → web_crawler.rs 调 tabby_crawler::crawl_pipeline（超时 CRAWLER_TIMEOUT_SECS = 7200）
-    → readability 抽取 + llms.txt 解析 → StructuredDocIndexer 写 Tantivy
-```
-
-status 取值只有 `PENDING` / `INDEXED` / `FAILED` 三种（`ee/tabby-db/src/ingestion.rs` · `enum IngestedDocumentStatusDAO` +24），**没有** `processing` / `done` / `error`。
-
-### Ingestion Management (GraphQL)
-
-```graphql
-# 注册一个待抓取的自定义文档（mutation 名是 createCustomDocument，不是 createWebDocument）
-mutation {
-  createCustomDocument(input: { name: "api-docs", url: "https://docs.example.com/api" })
-}
-
-# 抓取进度按 source 聚合，返回 Vec，不是单对象
-query {
-  # source id 由 schema 层拼出来：custom_web_document:{id} / preset_web_document:{name}
-  # （ee/tabby-schema/src/schema/web_documents.rs · format_source_id +19）
-  ingestionStatus(sources: ["custom_web_document:1"]) {
-    source
-    pending      # 三个计数：
-    failed
-    total
-  }
-}
-
-# 删除文档（同时移除索引）
-mutation { deleteCustomDocument(id: "<doc-id>") }
-
-# preset 文档只允许启停，不允许改内容
-mutation { setPresetDocumentActive(input: { id: "<id>", active: true }) }
-```
-
-对应的表是 `web_documents`（preset/custom 用 `is_preset` 区分）与 `ingested_documents`，DAO 在 `ee/tabby-db/src/web_documents.rs` 和 `ee/tabby-db/src/ingestion.rs`；服务在 `ee/tabby-webserver/src/service/web_documents.rs` 与 `ee/tabby-webserver/src/service/ingestion.rs`。
-
----
-
-## 9.6 Code Repository Integration
-
-### Managed Repositories (EE)
-
-Git repositories registered for indexing and context retrieval. 存的是 `repositories` 表（`ee/tabby-db/src/repositories.rs` · `RepositoryDAO`），服务在 `ee/tabby-webserver/src/service/repository/git.rs`；界面上在 `/settings/providers/git`。
-
-```graphql
-# Add a Git repository —— 返回新建记录的 ID，不是对象
-mutation {
-  createGitRepository(
-    name: "my-project",
-    gitUrl: "https://github.com/org/my-project.git"
-    refs: ["+refs/heads/main:refs/remotes/origin/main"]   # 可选，0050 迁移加的列
-  )
-}
-
-mutation { updateGitRepository(input: UpdateGitRepositoryInput) }
-mutation { deleteGitRepository(id: "<id>") }
-
-# List repositories —— node 是 GitRepository：id / name / gitUrl / refs / jobInfo
-# **没有** active、也**没有** lastIndexedAt（active 属于 provided_repositories）
-query {
-  gitRepositories(first: 20) {
-    edges {
-      node {
-        id
-        name
-        gitUrl
-        refs { name commit }
-        jobInfo {
-          command          # 可直接喂给 triggerJobRun 的 JSON 字符串
-          lastJobRun { id job exitCode startedAt finishedAt }
-        }
-      }
-    }
-    pageInfo { hasNextPage endCursor }
-  }
-}
-```
-
-`GitRepository` 的字段定义见 `ee/tabby-schema/src/schema/repository/git.rs` · `struct GitRepository` +26；仓库的检索源 id 统一是 `git:{id}`（同文件 · `format_source_id` +11）。
-
-### Third-Party Integration (GitHub / GitLab)
-
-Synchronizes issues, pull requests, and merge requests into the indexing pipeline:
-
-```graphql
-# Create GitHub integration —— 入参是 input 对象，字段是 kind / displayName / accessToken / apiBase
-# IntegrationKind 只有 GITHUB / GITLAB / GITHUB_SELF_HOSTED / GITLAB_SELF_HOSTED
-# 返回值是新建记录的 ID（不是对象，也没有 syncStatus 字段）
-mutation {
-  createIntegration(input: {
-    kind: GITHUB
-    displayName: "org/repo"
-    accessToken: "ghp_xxxxxx"
-    apiBase: null            # 自建实例才需要填
-  })
-}
-
-mutation { updateIntegration(input: { ... }) }
-mutation { deleteIntegration(id: "<id>", kind: GITHUB) }
-
-# Trigger sync manually —— command 是 BackgroundJobEvent 的 serde JSON（externally tagged）
-# **不存在** jobType: TRIGGER_REPO_SYNC 这种写法
-mutation {
-  triggerJobRun(command: "{\"SyncThirdPartyRepositories\":1}")
-}
-
-# 可用的 job 名（query jobs 直接列出来）
-query { jobs }
-```
-
-`command` 的合法形状见 `ee/tabby-webserver/src/service/background_job/mod.rs` · `enum BackgroundJobEvent` +86（`SchedulerGitRepository` / `SchedulerGithubGitlabRepository` / `SyncThirdPartyRepositories` / `WebCrawler` / `IndexGarbageCollection` / `SyncIngestionIndex` / `SyncPagesIndex` / `Hourly` / `Daily`），`to_command` 就是把该枚举 `serde_json::to_string`。
-
-集成记录本身存 `integrations` 表（`ee/tabby-db/src/integrations.rs` · `IntegrationDAO`：`kind` / `display_name` / `access_token` / `api_base` / `error` / `synced`），同步下来的仓库存 `provided_repositories`（`ee/tabby-db/src/provided_repositories.rs`，**这张表才有 `active`**）。
-
-### Indexed Content from Integrations
-
-| 源类型 | 索引字段 | 用途 |
+| 关注面 | 核心源码 | 说明 |
 |--------|---------|------|
-| Pull Request | title, body, diff, files | Code completion context (code chunks) |
-| GitHub Issue / GitLab MR | title, description, comments | Answer Engine RAG context |
-| Commit messages + diffs | message, added_lines, removed_lines | Code search across history |
+| 用户 | `ee/tabby-db/src/users.rs` · `struct UserDAO` `+0`；`ee/tabby-schema/src/schema/auth.rs` · `struct UserSecured` `+0` | `is_admin: bool`，无 role 列 |
+| 认证服务 | `ee/tabby-webserver/src/service/auth.rs` · `impl AuthenticationService` · `register` `+0`；`allow_self_signup` | 注册、自助注册条件、邀请 |
+| JWT | `ee/tabby-webserver/src/jwt.rs` · `generate_jwt` `+0`；`validate_jwt` | access 30 分钟；密钥环境变量或进程内随机 |
+| Refresh token | `ee/tabby-db/src/refresh_tokens.rs` · `impl DbConn` · `create_refresh_token` `+0`；`renew_refresh_token`；`delete_expired_token` | 7 天 SQL 写死 |
+| 授权检查 | `ee/tabby-webserver/src/service/mod.rs` · `impl ServerContext` · `authorize_request` `+0`；`check_admin` | `/v1/*` 与 `/v1beta/*` 的 token 校验 |
+| Access policy | `ee/tabby-webserver/src/service/access_policy.rs` · `impl AccessPolicyService` · `list_source_id_read_access` `+0` | source_id ↔ 用户组 读权限 |
+| License | `ee/tabby-schema/src/schema/license.rs` · `enum LicenseType` `+0`；`ee/tabby-webserver/src/service/license.rs` · `validate_license` `+0` | RS512 JWT；离线校验 |
+| 后台任务 | `ee/tabby-webserver/src/service/background_job/mod.rs` · `start` `+0` | `@hourly` / `@daily` / `*/10` 三个 cron 流 |
+| SMTP | `ee/tabby-webserver/src/service/email/mod.rs` · `impl EmailService` · `update_setting` `+0` | 模板在 `ee/tabby-email/emails/`（.tsx） |
+| 设置 | `ee/tabby-schema/src/schema/setting.rs` · `struct SecuritySetting` `+0` | security / network / branding 三类 |
+| 页面 / 会话 | `ee/tabby-schema/src/schema/mod.rs` · `impl Subscription` · `create_page_run` `+0`；`impl Query` · `threads` | 页面由订阅产生，无 `createPage` |
+| 通知 | `ee/tabby-schema/src/schema/notification.rs` · `trait NotificationService` `+0` | `NotificationRecipient::Admin` / `AllUser` |
+
+### 2.2 技术前置条件
+
+| 条件 | 细节 |
+|------|------|
+| 数据库 | SQLite（`ee/tabby-db`），26 张业务表；迁移 0001→0050 缺 0032 |
+| 依赖 | 无 Redis、无 metal feature；认证依赖 `jsonwebtoken`（RS512） |
+| 初始化 | 首个用户由 `register` 建为 admin（`is_admin = !is_admin_initialized`） |
+| 权限 | 管理操作 `check_admin`；OAuth / LDAP / 安全设置额外 `check_license(&[Enterprise])` |
+| 邮件 | 模板在 `ee/tabby-email`（**非 crate**，TSX 组件）；发送经 `EmailServiceImpl` |
+| GraphQL 规模 | 43 Queries / 62 Mutations / 5 Subscriptions；`ServiceLocator` 暴露 23 个服务访问器 |
+
+### 2.3 开发调用图
+
+```mermaid
+flowchart TD
+    subgraph Resolvers[GraphQL resolvers - ee/tabby-schema/src/schema/mod.rs]
+        Q[impl Query]
+        M[impl Mutation]
+        S[impl Subscription]
+    end
+    subgraph Locator[ServiceLocator - 23 个访问器]
+        L[ServiceLocator]
+    end
+    subgraph Services[服务实现 - ee/tabby-webserver/src/service]
+        AUTH[auth.rs]
+        EMAIL[email/mod.rs]
+        LIC[license.rs]
+        POL[access_policy.rs]
+        BG[background_job/mod.rs]
+    end
+    subgraph DB[数据层 - ee/tabby-db/src]
+        USERS[users.rs]
+        REFRESH[refresh_tokens.rs]
+        POLDB[access_policy.rs]
+        SETTING[server_setting.rs]
+    end
+    Q --> L
+    M --> L
+    S --> L
+    L --> AUTH
+    L --> EMAIL
+    L --> LIC
+    L --> POL
+    L --> BG
+    AUTH --> USERS
+    AUTH --> REFRESH
+    POL --> POLDB
+    LIC --> SETTING
+    EMAIL --> SETTING
+```
+
+### 2.4 机制详解：用户管理与认证
+
+**用户注册**（`ee/tabby-webserver/src/service/auth.rs` · `impl AuthenticationService` · `register` `+0`）：
+
+1. 先查邀请（`check_invitation`）——有邀请码则走 `create_user_with_invitation`，否则普通 `create_user`。
+2. email 唯一性校验，失败 `bail!`。
+3. `password_hash` 后落库；`is_admin = !is_admin_initialized`（首个注册者为管理员）。
+4. `create_refresh_token` + `generate_jwt` 签发双 token；`mail.send_signup` 失败仅 warn，不阻断注册。
+
+**自助注册开关**（同文件 · `allow_self_signup` `+0`）：返回 `security_setting.allowed_register_domain_list` 非空 **且** `mail.read_setting().is_some()`（SMTP 已配）。两个条件同时为 true 才放开。
+
+**JWT 生命周期**（`ee/tabby-webserver/src/jwt.rs` · `generate_jwt` `+0` / `validate_jwt`）：
+
+- Access token TTL = `JWT_DEFAULT_EXP = 30 * 60`（30 分钟，lazy_static）。
+- Refresh token 存 `refresh_tokens` 表，SQL 写死 `datetime('now', '+7 days')`；`renew_refresh_token` 顺延。
+- 密钥来自环境变量 `TABBY_WEBSERVER_JWT_TOKEN_SECRET`；未设置则进程内随机 `Uuid::v4`，重启即失效（格式非法直接 `exit(1)`）。
+
+**REST 授权**（`ee/tabby-webserver/src/service/mod.rs` · `impl ServerContext` · `authorize_request` `+0`）：仅 `/v1/` 与 `/v1beta/` 路径；需 `Authorization: Bearer`；先 `JWT verify_access_token`（放行不看 license），否则要求 `ensure_valid_license` 成功；license 无效时 `requires_owner = true`，只有 owner 的 auth token 能过。
+
+### 2.5 机制详解：RBAC 与访问策略
+
+真实模型只有一个维度：**source_id（代码 / 文档 / Page 的检索源）对某个用户组可读**。
+
+- 表：`source_id_read_access_policies`（`(source_id, user_group_id)` 唯一）、`user_groups`（无 description）、`user_group_memberships`（`is_group_admin`）。迁移 `0038_add-access-control-tables.up.sql`。
+- DAO：`ee/tabby-db/src/access_policy.rs` · `impl DbConn` · `allow_read_source` `+0`；`ee/tabby-db/src/user_groups.rs` · `impl DbConn` · `upsert_user_group_membership` `+0`。
+- 服务：`ee/tabby-webserver/src/service/access_policy.rs` · `impl AccessPolicyService` · `grant_source_id_read_access` `+0` / `revoke_source_id_read_access` / `list_source_id_read_access`。
+- 不存在 `grantAccessPolicy` / `revokeAccessPolicy` / `accessPolicies`；真实名是 `grantSourceIdReadAccess` / `revokeSourceIdReadAccess` / `sourceIdAccessPolicies`。
+
+### 2.6 机制详解：License
+
+**档位**（`ee/tabby-schema/src/schema/license.rs` · `enum LicenseType` `+0`）：Community（`min(seats,5)`，最多 1 管理员）、Team（`min(seats,50)`，最多 3）、Enterprise（`seats` 原值，不限）。`enum LicenseStatus` = Ok / Expired / SeatsExceeded；`enum LicenseFeature` 目前只有 `CustomLogo`。
+
+**格式**：JWT，`RS512` 签名；公钥来自 `ee/tabby-webserver/keys/license.key.pub`；必填 `exp/iat/sub/iss`，`iss == "tabbyml.com"`。
+
+**上传**（`ee/tabby-schema/src/schema/mod.rs` · `impl Mutation` · `upload_license` `+0`）：先 `count_active_users()`，状态非 Ok 直接 `bail!`，不写库；demo 模式禁止修改。
+
+**每日校验**（`ee/tabby-webserver/src/service/background_job/license_check.rs` · `impl LicenseCheckJob` · `cron` `+0`）：Community 直接 `return Ok(())`；其余在 `0 < expire_in_days < 7` 时给 Admin 发到期提醒。完全离线（本地读 JWT 比对 `expires_at`）。链路：`ee/tabby-webserver/src/service/background_job/mod.rs` · `start` `+0` 的 `@daily` → `BackgroundJobEvent::Daily` → `ee/tabby-webserver/src/service/background_job/daily.rs` · `impl DailyJob` · `run` `+0` → `LicenseCheckJob::cron`。
+
+### 2.7 机制详解：文档摄入与网页
+
+**两条链路，不要混**：
+
+- (A) 文档推送（ingestion）：`POST /v1beta/ingestion` → 写 `ingested_documents`（status=PENDING）→ 每 10 秒 `SyncIngestionIndexJob::cron` → `StructuredDocIndexer` 写 Tantivy → INDEXED / FAILED。
+- (B) URL 抓取（web crawler）：`createCustomDocument` → `BackgroundJobEvent::WebCrawler` → `web_crawler.rs`（超时 `CRAWLER_TIMEOUT_SECS=7200`）→ 写 Tantivy。
+
+状态只有 PENDING / INDEXED / FAILED（`ee/tabby-db/src/ingestion.rs` · `enum IngestedDocumentStatusDAO` `+0`）。source_id 前缀：`custom_web_document:{id}` / `preset_web_document:{name}`（`ee/tabby-schema/src/schema/web_documents.rs` · `impl CustomWebDocument` · `format_source_id` `+0`）。
+
+### 2.8 机制详解：代码仓库与集成
+
+Git 仓库存 `repositories` 表（`RepositoryDAO`）；服务 `ee/tabby-webserver/src/service/repository/git.rs` · `impl GitRepositoryService` · `create` `+0`。检索源 id = `git:{id}`（`ee/tabby-schema/src/schema/repository/git.rs` · `impl GitRepository` · `format_source_id` `+0`）。`refs` 列是 0050 迁移加的。
+
+第三方集成存 `integrations`（`IntegrationDAO`：kind / display_name / access_token / api_base / error / synced）；同步下来的仓库存 `provided_repositories`（**这张表才有 `active`**）。`triggerJobRun` 的 `command` 是 `BackgroundJobEvent` 的 serde JSON（externally tagged），不存在 `jobType: TRIGGER_REPO_SYNC` 写法。
+
+### 2.9 测试覆盖（回源码确认）
+
+| 源码 | 单测 |
+|------|------|
+| `ee/tabby-webserver/src/service/auth.rs` | `test_register_email`、`test_allow_self_signup` |
+| `ee/tabby-webserver/src/jwt.rs` | `test_generate_jwt`、`test_validate_jwt` |
+| `ee/tabby-webserver/src/service/license.rs` | `test_validate_license`、`test_expired_license`、`test_missing_field`、`test_license_mutations` |
+| `ee/tabby-webserver/src/service/repository/git.rs` | `test_duplicate_repository_error`、`test_repository_mutations` |
+| `ee/tabby-webserver/src/service/email/mod.rs` | `test_update_email_with_service`、`test_send_email`、`test_send_test_email` |
+| `ee/tabby-webserver/src/service/access_policy.rs` | 无独立单测（依赖 `access_policy` 表集成路径） |
 
 ---
 
-## 9.7 Email Settings (SMTP)
+## 3. 验证、缺口与后续修改
 
-### SMTP Configuration
+### 3.1 代码回核与生产实测记录
 
-```graphql
-# Configure SMTP server
-mutation {
-  updateEmailSetting(
-    host: "smtp.yourcompany.com",
-    port: 587,
-    username: "noreply@yourcompany.com",
-    password: "smtp-password",
-    tlsEnabled: true      # Use STARTTLS
-  ) {
-    success
-  }
-}
+| 结论 | 核验方式 | 结果 |
+|------|---------|------|
+| 无 `role` 列，只有 `is_admin: bool` | `anchor.py syms` 读 `users.rs` | 确认 |
+| 无 `deleteUser` | 全仓 grep `delete_user` / `deleteUser` | 确认（只命中 userGroup / db 清理） |
+| 无 `createPage` | 全仓 grep `create_page` / `createPage` | 确认（只命中 `create_page_run` + db 内部） |
+| 无 `grantAccessPolicy` 系列 | 读 `access_policy.rs` 与 mod.rs | 确认真实名 |
+| 自助注册双条件 | 读 `allow_self_signup` 函数体 | 确认 |
+| JWT 30min / refresh 7d | 读 `jwt.rs`、`refresh_tokens.rs` | 确认 |
+| License RS512 + iss | 读 `license.rs` | 确认 |
+| License 每日离线校验 | 读 `license_check.rs` | 确认（Community 跳过） |
+| SMTP 模板是 4 个 .tsx | `ls ee/tabby-email/emails/` | 确认（invitation / password_reset / signup_success / test） |
+| server_setting 是单数表名 | grep `INSERT INTO server_setting` | 确认（旧版误写 `_server_settings`） |
+| 26 表 / 49 迁移 / 167 fn / 23 访问器 | SPEC §4 底账 | 直接用 |
 
-# Test email delivery
-mutation {
-  triggerTestEmail(to: "admin@example.com") {
-    sent
-    error
-  }
-}
-```
+### 3.2 已知缺口和待验证事项
 
-### Email Templates (in `ee/tabby-email/`)
+- [ ] `uploadLicense` 的 JWT 签发（激活服务器侧）未在本仓库验证，只有校验侧代码。
+- [ ] 生产实测 `POST /v1beta/ingestion` 完整链路未在本机跑通（依赖嵌入模型与 Tantivy）。
+- [ ] SMTP 模板的 `inviteUrl` / `resetUrl` 变量名以 `ee/tabby-email/emails/*.tsx` 为准，未做邮件渲染实测。
+- [ ] `sourceIdAccessPolicies` 的嵌套返回结构以 `AccessPolicyService::list_source_id_read_access` 为准，未逐字段跑 GraphQL。
+- [ ] `markNotificationsRead` 的可选 `notification_id` 行为未做端到端 GraphQL 实测。
 
-| Template | Trigger | Variables |
-|----------|---------|-----------|
-| `invitation.html` | New user invited | `name`, `inviteUrl`, `serverName` |
-| `password_reset.html` | User requests password reset | `name`, `resetUrl`, `expiry` |
-| `welcome.html` | First login (optional) | `name`, `serverUrl` |
+### 3.3 本篇纠正清单（相对旧版）
 
----
-
-## 9.8 Server Settings
-
-### Setting Categories
-
-```graphql
-# Network settings (host, port, HTTPS)
-query { networkSetting { host port https } }
-mutation { updateNetworkSetting(host: "0.0.0.0", port: 8080, https: true) { success } }
-
-# Security settings (registration, CORS, rate limits)
-query { securitySetting { allowRegistration corsAllowOrigins } }
-mutation { updateSecuritySetting(allowRegistration: false) { success } }
-
-# Branding settings (logo, colors, custom CSS)
-query { brandingSetting { logoUrl primaryColor customCss } }
-mutation { updateBrandingSetting(logUrl: "https://...", customCss: "...") { success } }
-```
-
-### Settings Persistence
-
-All settings are stored as JSON blobs in the `_server_settings` table in SQLite:
-
-```sql
-INSERT OR REPLACE INTO _server_settings (key, value)
-VALUES ('network', '{"host":"0.0.0.0","port":8080}');
-```
-
----
-
-## 9.9 Usage Analytics
-
-### Metrics Available
-
-| Metric | Aggregation | Query API |
-|--------|------------|-----------|
-| **Completion** (view/select) | Daily count per user | GraphQL `dailyStats` |
-| **Chat** (view/select) | Daily count per user | GraphQL `dailyStats` |
-| **Event detail** | Raw event log | GraphQL `userEvents` |
-| **Disk Usage** | Storage stats | GraphQL `diskUsageStats` |
-| **Team Analytics** | Aggregated summaries | Reports page in Admin UI |
-
-### GraphQL Query Example
-
-```graphql
-# Get usage stats for a user in a date range
-query {
-  dailyStats(
-    user: "user-uuid",
-    since: "2025-07-01",
-    until: "2025-07-31"
-  ) {
-    completion { view select }    # {"view": 1234, "select": 567}
-    chat { view select }          # {"view": 89, "select": 34}
-  }
-}
-
-# Get team-wide stats (all users)
-query {
-  dailyStats(
-    since: "2025-07-01",
-    until: "2025-07-31"
-  ) {
-    completion { view select }
-    chat { view select }
-  }
-}
-
-# Raw user events (for detailed analysis)
-query {
-  userEvents(
-    first: 100,
-    after: null,
-    filter: { type: SELECT, since: "2025-07-01" }
-  ) {
-    edges {
-      node {
-        id
-        userId
-        type       # "view" | "select" | "completion_time"
-        payload    # JSON details
-        createdAt
-      }
-    }
-  }
-}
-```
-
----
-
-## 9.10 Web Pages & Threads
-
-### Web Pages (Persistent Answer Engine Content)
-
-Web Pages are persistent content pages created from Answer Engine interactions:
-
-```graphql
-# Create a new page
-mutation {
-  createPage(title: "Project Architecture Guide", markdown: "# ...") {
-    id
-    title
-    url
-  }
-}
-
-# Get all pages for a user
-query {
-  pages(first: 20) {
-    edges {
-      node {
-        id
-        title
-        createdAt
-        updatedAt
-      }
-    }
-  }
-}
-
-# Stream page generation (real-time)
-subscription {
-  createPageRun(input: { prompt: "Summarize our codebase architecture" }) {
-    delta
-    done
-  }
-}
-```
-
-### Chat Threads
-
-```graphql
-# List user's threads
-query {
-  threads(first: 50, after: null) {
-    edges {
-      node {
-        id
-        title
-        messageCount
-        createdAt
-        updatedAt
-      }
-    }
-  }
-}
-
-# Stream a new thread run
-subscription {
-  createThreadRun(threadId: "thread-uuid", message: "How does auth work here?") {
-    delta       # Streaming text chunk
-    done        # true when complete
-  }
-}
-```
-
----
-
-## 9.11 Notifications
-
-### Notification Types
-
-| Type | Trigger | Destination |
-|------|---------|------------|
-| `job_complete` | Background job finished | UI notification bell + email [EE] |
-| `job_error` | Background job failed | UI + email |
-| `invitation_sent` | User invited | Email (sent by SMTP) |
-| `license_expiring` | License < 7 days from expiry | Admin notification |
-
-### Notification Operations
-
-```graphql
-# Get unread notifications
-query {
-  notifications(filter: { read: false }, first: 50) {
-    edges {
-      node {
-        id
-        type
-        payload
-        createdAt
-      }
-    }
-  }
-}
-
-# Mark as read
-mutation {
-  markNotificationRead(id: "notif-uuid") { success }
-}
-```
-
----
-
-## 9.12 Admin Operations Summary Table
-
-| 管理任务 | 入口 | API（Q = query，其余为 mutation；名称全部取自 `ee/tabby-schema/src/schema/mod.rs`） |
-|---------|------|-----|
-| 用户管理 | Admin → Users | Q `users`; `register`, `createInvitation`, `deleteInvitation`, `updateUserActive`, `updateUserRole`, `resetUserAuthToken`, `logoutAllSessions` |
-| SSO/OAuth 配置 | Admin → SSO | Q `authProviders`, `oauthCredential`, `oauthCallbackUrl`; `updateOauthCredential`, `deleteOauthCredential` |
-| LDAP 配置 | Admin → SSO | Q `ldapCredential`; `updateLdapCredential`, `deleteLdapCredential`, `testLdapConnection`, `tokenAuthLdap` |
-| 用户组 / 访问策略 | Admin → Access Control | Q `userGroups`, `sourceIdAccessPolicies`; `createUserGroup`, `deleteUserGroup`, `upsertUserGroupMembership`, `deleteUserGroupMembership`, `grantSourceIdReadAccess`, `revokeSourceIdReadAccess` |
-| License 管理 | Admin → License | Q `license`; `uploadLicense`, `resetLicense` |
-| Email/SMTP | Admin → Email | Q `emailSetting`; `updateEmailSetting`, `deleteEmailSetting`, `sendTestEmail` |
-| 安全 / 网络 / 品牌设置 | Admin → Settings | Q `securitySetting`, `networkSetting`, `brandingSetting`; `updateSecuritySetting`, `updateNetworkSetting`, `updateBrandingSetting` |
-| 模型配置 | 改 `~/.tabby/config.toml` | **GraphQL 里没有任何模型增删改操作**，只有一个连通性测试查询 `testModelConnection` |
-| Git Repos | Admin → Repositories | Q `gitRepositories`; `createGitRepository`, `updateGitRepository`, `deleteGitRepository`, `triggerJobRun` |
-| 集成管理 | Admin → Integration | Q `integrations`, `integratedRepositories`; `createIntegration`, `updateIntegration`, `deleteIntegration`, `updateIntegratedRepositoryActive`, `updateIntegratedRepositoryRefs` |
-| 自定义文档 | Admin → Documents | Q `customWebDocuments`, `presetWebDocuments`; `createCustomDocument`, `deleteCustomDocument`, `setPresetDocumentActive` |
-| Usage Analytics | Admin → Analytics | GraphQL `dailyStats`, `userEvents` |
-| Web Pages | Web UI → Pages | GraphQL `pages`, `createPage` |
-| Chat Threads | Chat Panel | GraphQL `threads`, subscriptions |
-| 服务器设置 | Admin → Settings | GraphQL `networkSetting/securitySetting/brandingSetting` |
-| Notifications | Notification Bell | GraphQL `notifications`, `markNotificationRead` |
+| 旧版 | 新版 |
+|------|------|
+| §9.1 写 `Role` 枚举、`updateUserRole(id:, isAdmin:)` 无来源 | 明确无 role 列，`is_admin: bool`；`update_user_role` 签名带 `impl Mutation` 定位 |
+| §9.2 JWT 写 `Module:ee/.../jwt.rs`（路径错） | 修正为 `ee/tabby-webserver/src/jwt.rs` · `generate_jwt` `+0` |
+| §9.7 邮件模板写 `invitation.html` / `password_reset.html` / `welcome.html` | 修正为 `ee/tabby-email/emails/*.tsx`（invitation / password_reset / signup_success / test） |
+| §9.9 用量分析写 `dailyStats` 用于 chat | 修正为 `chatDailyStats` 才是 chat 用量；`dailyStats` 是补全用量 |
+| §9.10 写存在 `createPage` mutation | 修正：**不存在**，页面由 `createPageRun` 订阅产生 |
+| §9.11 写 `markNotificationRead`（单数） | 修正：**`markNotificationsRead`**（`mark_notifications_read`，可选 `notification_id`） |
+| §9.12 汇总表把 `createPage` 列入 | 移除；页面对应 `createPageRun`（S） |
+| 数据库表名写 `_server_settings` | 修正为 **`server_setting`**（单数） |
+| 12 处锚点格式不合规（`impl X` 无 `+N`、裸 basename） | 全部改成 `文件` · `impl Type` · `符号` `+N` 正规范 |

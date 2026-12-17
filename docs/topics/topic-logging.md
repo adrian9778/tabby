@@ -1,6 +1,6 @@
 # 专题：日志相关（这个项目里记录日志的内容与机制）
 
-> **代码基准**：`adrian@3424897`（2026-12-13 复核；相对 `fa25b1cf` 无日志通道相关改动，仅把短路径引用展开为全路径、补 `TABBY_MCP_TOKEN` 与 MCP 专题互链）。
+> **代码基准**：`adrian@7d7bf73`（2026-12-17 复核；相对 `3424897` 无日志通道相关改动，仅把代码基准推进到当前 HEAD）。
 > **范围**：覆盖 Tabby 主进程与各子进程**产生的全部日志**——① Rust 结构化日志（`tracing`，含文件/行号、级别、`RUST_LOG` 控制、OTLP 导出）；② 事件日志（`/v1/events` 上报的补全/对话用户行为事件，走「OSS 文件 JSONL」或「EE SQLite」两条链路）；③ Prometheus `/metrics`；④ 匿名用量遥测（`usage`）；⑤ `llama-server` 子进程 stderr 的收集、诊断与重试；⑥ 模型下载的进度条与完整性日志；⑦ 启动/下载子命令的用户可见提示（banner、InfoMessage、spinner）。**不覆盖**：HTTP 请求的访问日志中间件（项目无独立的 access-log 中间件，见 §3.2）、LLM 推理服务自身（`http_api_bindings` 等）的内部日志细节、前端 IDE 扩展的日志、数据库表内容的业务含义。
 > **术语约定**：OSS = 开源构建（`cargo build`，无 `ee` feature）；EE = 企业版（`cargo build --features ee`，对应 `tabby_webserver` crate）；`prod` feature = 生产构建特性（`cfg!(feature = "prod")`，影响默认日志级别与启动 spinner）；TABBY_ROOT = 数据根目录（默认 `~/.tabby`，可用 `TABBY_ROOT` 覆盖）；事件日志 = 由客户端（IDE 扩展）主动 POST 到 `/v1/events` 的行为事件，与「服务端结构化日志」是两套东西。
 
@@ -75,6 +75,18 @@
 
 ### 1.2 生产主流程图
 
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```
 ① 进程启动 (tabby serve / tabby download)
    │
@@ -112,6 +124,18 @@
    │  ├─ fatal!(...) → tracing::error + exit(1)
    │  ├─ llama-server 退出 → 收 stderr 100行 → 诊断 → 重启/exit(1)
    │  └─ OTelGuard::drop → tracer_provider.shutdown()
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```
 
 ### 1.3 输入、处理环节、输出与接收方
@@ -157,16 +181,64 @@
 
 **例 1：排障看结构化日志**
 
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```bash
 RUST_LOG=tabby=trace tabby serve --model Qwen2.5-Coder-1.5B --port 9080
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```
 
 输出（终端，含文件+行号）：
 
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```
 DEBUG tabby::serve: Starting server, this might take a few minutes...
 INFO  llama_cpp_server::supervisor: ... Waiting for llama-server to start...
 DEBUG tabby::services::completion: ...
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```
 
 `RUST_LOG=tabby=trace` 把 `tabby` 前缀模块提到 trace，其余仍按默认。进程退出前 `OtelGuard` 触发 `shutdown`（无 OTLP 时为空操作）。
@@ -175,8 +247,32 @@ DEBUG tabby::services::completion: ...
 
 IDE 扩展上报一个 `view` 事件后，`<TABBY_ROOT>/events/2026-12-08.json` 追加一行：
 
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```json
 {"user":null,"ts":1733642400000,"event":{"type":"view","completion_id":"abc123","choice_index":0}}
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```
 
 `ts` 是毫秒时间戳（`timestamp()`），`user` 取 `x-tabby-user` 头（缺失为 null），`event.type` 是原始上报的 type。文件按天分片（`YYYY-MM-DD.json`），主进程每 5s 批量 flush。
@@ -187,8 +283,32 @@ EE 下同一 `view` 事件会：`UPDATE user_completions SET views=views+1, upda
 
 **例 4：看指标**
 
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```bash
 curl -s http://127.0.0.1:9080/metrics
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```
 
 返回 Prometheus 文本（`http_requests_total`、补全相关 counter 等）。**例 5：llama-server 崩溃诊断**——子进程因 CUDA 显存不足退出，主进程收集 stderr，打印 `Recent llama-cpp errors:` + 最近 100 行 + `analyze_error_message` 命中 `cudaMalloc` 给出的 CUDA 建议；若在启动 60s 内已重启 5 次，`exit(1)`。
@@ -203,42 +323,42 @@ curl -s http://127.0.0.1:9080/metrics
 
 | 层 | 符号 | 位置 |
 |---|---|---|
-| tracing/OTel 初始化 | `otel::init_tracing_subscriber` | `crates/tabby/src/otel.rs:52` |
-| OTel exporter | `otel::init_tracer_provider` | `crates/tabby/src/otel.rs:31` |
-| Resource（service name/version/env） | `otel::resource` | `crates/tabby/src/otel.rs:19` |
-| OtelGuard drop（shutdown） | `OtelGuard` | `crates/tabby/src/otel.rs:92` |
-| `fatal!` 宏 | `main.rs` | `crates/tabby/src/main.rs:77` |
-| 事件路由 | `routes::events::log_event` | `crates/tabby/src/routes/events.rs:28` |
-| OSS 事件日志器 | `services::event::create_event_logger` | `crates/tabby/src/services/event.rs:121` |
-| OSS 事件日志器 | `services::event::EventService::write` | `crates/tabby/src/services/event.rs:105` |
+| tracing/OTel 初始化 | `otel::init_tracing_subscriber` | `crates/tabby/src/otel.rs` · `init_tracing_subscriber` `+0` |
+| OTel exporter | `otel::init_tracer_provider` | `crates/tabby/src/otel.rs` · `init_tracer_provider` `+0` |
+| Resource（service name/version/env） | `otel::resource` | `crates/tabby/src/otel.rs` · `resource` `+0` |
+| OtelGuard drop（shutdown） | `OtelGuard` | `crates/tabby/src/otel.rs` · `struct OtelGuard` `+0` |
+| `fatal!` 宏 | `main.rs` | `crates/tabby/src/main.rs` · `macro fatal` `+0` |
+| 事件路由 | `routes::events::log_event` | `crates/tabby/src/routes/events.rs` · `log_event` `+0` |
+| OSS 事件日志器 | `services::event::create_event_logger` | `crates/tabby/src/services/event.rs` · `create_event_logger` `+0` |
+| OSS 事件日志器 | `services::event::EventService::write` | `crates/tabby/src/services/event.rs` · `impl EventLogger` · `write` `+0` |
 | 事件协议（Event/LogEntry/EventLogger） | `api::event` | `crates/tabby-common/src/api/event.rs` |
-| EE 事件入库 | `service::event_logger::create_event_logger` | `ee/tabby-webserver/src/service/event_logger.rs:12` |
+| EE 事件入库 | `service::event_logger::create_event_logger` | `ee/tabby-webserver/src/service/event_logger.rs` · `create_event_logger` `+0` |
 | user_events 表 | `UserEventDAO` | `ee/tabby-db/src/user_events.rs` |
 | user_completions 表 | `UserCompletionDAO` | `ee/tabby-db/src/user_completions.rs` |
-| /metrics 路由 | `routes::metrics::metrics` | `crates/tabby/src/routes/metrics.rs:6` |
-| Prometheus 层装配 | `routes::mod::run_app` | `crates/tabby/src/routes/mod.rs:14` |
-| 遥测 | `usage::capture` | `crates/tabby-common/src/usage.rs:84` |
+| /metrics 路由 | `routes::metrics::metrics` | `crates/tabby/src/routes/metrics.rs` · `metrics` `+0` |
+| Prometheus 层装配 | `routes::mod::run_app` | `crates/tabby/src/routes/mod.rs` · `run_app` `+0` |
+| 遥测 | `usage::capture` | `crates/tabby-common/src/usage.rs` · `capture` `+0` |
 | 子进程 stderr 收集 | `LlamaCppSupervisor` | `crates/llama-cpp-server/src/supervisor.rs` |
-| 下载进度条 | `WrappedBar` | `crates/aim-downloader/src/bar.rs:64` |
+| 下载进度条 | `WrappedBar` | `crates/aim-downloader/src/bar.rs` · `impl WrappedBar` · `new` `+0` |
 | 终端提示 | `InfoMessage` | `crates/tabby-common/src/terminal.rs` |
 
 **测试**：`event.rs` 无单测；`routes/events.rs` 无单测；`user_events.rs`/`user_completions.rs` 有 DAO 层 `#[cfg(test)]`（内存/测试 DB）；`usage.rs` 无单测。结构化日志与指标靠运行时验证。
 
 ### 2.2 技术前置条件：配置、依赖、初始化、权限与数据
 
-**初始化顺序**（`main.rs:53`）：`color_eyre::install().expect` → `Cli::parse` → `_guard = otel::init_tracing_subscriber(cli.otlp_endpoint)` → `Config::load().expect` → 建 TABBY_ROOT（chmod 0700，unix）→ 分派 `Serve`/`Download`。**`_guard` 必须在整个生命周期存活**（否则 drop 即 shutdown）。
+**初始化顺序**（`crates/tabby/src/main.rs` · `main` `+0`）：`color_eyre::install().expect` → `Cli::parse` → `_guard = otel::init_tracing_subscriber(cli.otlp_endpoint)` → `Config::load().expect` → 建 TABBY_ROOT（chmod 0700，unix）→ 分派 `Serve`/`Download`。**`_guard` 必须在整个生命周期存活**（否则 drop 即 shutdown）。
 
 **配置与开关**：
 
 | 键/变量 | 默认 | 作用 | 锚点 |
 |---|---|---|---|
-| `RUST_LOG` | 无 | 追加到默认级别 | `otel.rs:76-78` |
-| `--otlp-endpoint` | None（隐藏） | 有值→建 OTel exporter | `otel.rs:55` |
-| `TABBY_DISABLE_USAGE_COLLECTION` | 空（启用） | 非空→不建 `UsageTracker` | `usage.rs:74-80` |
+| `RUST_LOG` | 无 | 追加到默认级别 | `crates/tabby/src/otel.rs` · `init_tracing_subscriber` `+24` |
+| `--otlp-endpoint` | None（隐藏） | 有值→建 OTel exporter | `crates/tabby/src/otel.rs` · `init_tracing_subscriber` `+3` |
+| `TABBY_DISABLE_USAGE_COLLECTION` | 空（启用） | 非空→不建 `UsageTracker` | `crates/tabby-common/src/usage.rs` · `struct Payload` `+6` |
 | `TABBY_ROOT` | `~/.tabby` | 事件日志目录根 | `path.rs` |
-| `TABBY_DOWNLOAD_HOST` / `TABBY_HUGGINGFACE_HOST_OVERRIDE` | huggingface.co / 无 | 下载源 | `tabby-download/src/lib.rs:13,17` |
-| `AIM_PROGRESSBAR_MESSAGE_FORMAT` 等 | 见代码 | 进度条格式 | `bar.rs:64+` |
-| `TABBY_MCP_TOKEN` | 无 | 非空才挂 MCP | `tabby-mcp-server/src/lib.rs:70` |
+| `TABBY_DOWNLOAD_HOST` / `TABBY_HUGGINGFACE_HOST_OVERRIDE` | huggingface.co / 无 | 下载源 | `crates/tabby-download/src/lib.rs` · `get_download_host` `+0` |
+| `AIM_PROGRESSBAR_MESSAGE_FORMAT` 等 | 见代码 | 进度条格式 | `crates/aim-downloader/src/bar.rs` · `impl WrappedBar` · `new` `+0` + |
+| `TABBY_MCP_TOKEN` | 无 | 非空才挂 MCP | `crates/tabby-mcp-server/src/lib.rs` · `routes` `+2` |
 
 **依赖**：`tracing`/`tracing-subscriber`/`tracing-opentelemetry`/`opentelemetry`/`opentelemetry_sdk`/`opentelemetry-otlp`/`opentelemetry-semantic-conventions`（`crates/tabby/Cargo.toml:40-46`）。**无 `tracing_appender`**（无文件 sink）。
 
@@ -246,8 +366,20 @@ curl -s http://127.0.0.1:9080/metrics
 
 #### 2.3.1 结构化日志初始化（`otel.rs`）
 
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```rust
-// otel.rs:52-90 (核心顺序)
+// `crates/tabby/src/otel.rs` · `init_tracing_subscriber` `+0` (核心顺序)
 let mut layers: Vec<Box<dyn Layer<Registry> + Send + Sync>> = Vec::new();
 let tracer_provider = if let Some(endpoint) = otlp_endpoint {
     let tracer_provider = init_tracer_provider(endpoint);   // 55
@@ -267,21 +399,57 @@ if let Ok(env) = std::env::var(EnvFilter::DEFAULT_ENV) {      // 76
 let env_filter = EnvFilter::builder().with_default_directive(LevelFilter::WARN.into())
     .parse_lossy(dirs);                                       // 80-82
 tracing_subscriber::registry().with(layers).with(env_filter).init();  // 84-87
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```
 
 **关键点**：fmt layer **恒在**（终端日志永远有，与 OTLP 无关）；`with_file`/`with_line_number` 让日志带源码位置；`EnvFilter::DEFAULT_ENV` = `RUST_LOG`，**追加**而非覆盖（`{dirs},{env}`）；默认兜底 `WARN`（`with_default_directive`，但 parse_lossy 后的 dirs 已含各 crate 级别，所以兜底只在未匹配前缀时生效）。
 
-**`init_tracer_provider`**（`otel.rs:31-49`）：`SpanExporter::builder().with_tonic().with_endpoint(endpoint).with_timeout(3s).build().unwrap()`；采样 `ParentBased(TraceIdRatioBased(1.0))`（全部采样）；`RandomIdGenerator`；`Resource{SERVICE_NAME=CARGO_PKG_NAME, SERVICE_VERSION=CARGO_PKG_VERSION, DEPLOYMENT_ENVIRONMENT_NAME="develop"}`；`with_batch_exporter(exporter, runtime::Tokio)`。
+**`init_tracer_provider`**（`crates/tabby/src/otel.rs` · `init_tracer_provider` `+0`）：`SpanExporter::builder().with_tonic().with_endpoint(endpoint).with_timeout(3s).build().unwrap()`；采样 `ParentBased(TraceIdRatioBased(1.0))`（全部采样）；`RandomIdGenerator`；`Resource{SERVICE_NAME=CARGO_PKG_NAME, SERVICE_VERSION=CARGO_PKG_VERSION, DEPLOYMENT_ENVIRONMENT_NAME="develop"}`；`with_batch_exporter(exporter, runtime::Tokio)`。
 
-**`OtelGuard::drop`**（`otel.rs:96-103`）：`tracer_provider.shutdown()`，Err → `eprintln!("{err:?}")`。
+**`OtelGuard::drop`**（`crates/tabby/src/otel.rs` · `impl Drop` · `drop` `+0`）：`tracer_provider.shutdown()`，Err → `eprintln!("{err:?}")`。
 
-#### 2.3.2 `fatal!` 宏（`main.rs:77`）
+#### 2.3.2 `fatal!` 宏（`crates/tabby/src/main.rs` · `macro fatal` `+0`）
 
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```rust
 macro_rules! fatal {
     ($msg:literal $(,)?) => { tracing::error!($msg); std::process::exit(1) };
     ($msg:literal, $($arg:tt)*) => { tracing::error!($msg, $($arg)*); std::process::exit(1) };
 }
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```
 
 **用途**：`serve` 期不可恢复错误（如 `axum::serve` 返回 Err）走 `fatal!`，先 `error!` 再退出，保证「日志有记录、进程不残留」。
@@ -290,8 +458,20 @@ macro_rules! fatal {
 
 **事件协议**（`crates/tabby-common/src/api/event.rs`）：
 
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```rust
-// event.rs:5  LogEventRequest (POST /v1/events 请求体)
+// `crates/tabby-common/src/api/event.rs` · `struct LogEventRequest` `+0`  LogEventRequest (POST /v1/events 请求体)
 pub struct LogEventRequest {
     #[serde(rename = "type")] pub event_type: String,  // "view"|"select"|"dismiss"
     pub completion_id: String,
@@ -300,11 +480,11 @@ pub struct LogEventRequest {
     #[serde(skip_serializing_if = "Option::is_none")] pub elapsed: Option<u128>,
 }
 
-// event.rs:107  LogEntry（写盘/入库的记录单元）
+// `crates/tabby-common/src/api/event.rs` · `struct LogEntry` `+0`  LogEntry（写盘/入库的记录单元）
 pub struct LogEntry { pub user: Option<String>, pub ts: u128, pub event: Event }
-// event.rs:113  timestamp() -> UNIX_EPOCH 毫秒
+// `crates/tabby-common/src/api/event.rs` · `timestamp` `+0`  timestamp() -> UNIX_EPOCH 毫秒
 
-// event.rs:122  EventLogger trait
+// `crates/tabby-common/src/api/event.rs` · `trait EventLogger` `+0`  EventLogger trait
 pub trait EventLogger: Send + Sync {
     fn log(&self, user: Option<String>, event: Event) {
         self.write(LogEntry { user, ts: timestamp(), event });
@@ -312,10 +492,22 @@ pub trait EventLogger: Send + Sync {
     fn write(&self, x: LogEntry);
 }
 
-// event.rs:133  ComposedLogger { logger1, logger2 }  → write 依次调两个
+// `crates/tabby-common/src/api/event.rs` · `struct ComposedLogger` `+0`  ComposedLogger { logger1, logger2 }  → write 依次调两个
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```
 
-`Event` 枚举（`event.rs:34`，serde snake_case + Option skip）：
+`Event` 枚举（`crates/tabby-common/src/api/event.rs` · `enum Event` `+0`，serde snake_case + Option skip）：
 
 | 变体 | 字段 | 语义 |
 |---|---|---|
@@ -325,14 +517,26 @@ pub trait EventLogger: Send + Sync {
 | `Completion` | completion_id, language, prompt, segments?, choices, user_agent? | 补全产生 |
 | `ChatCompletion` | （空） | 对话完成 |
 
-`Choice`（event.rs:21）`{index, text}`；`Segments`（event.rs:82）`{prefix, suffix?, clipboard?, git_url?, declarations?, filepath?}`；`Declaration`（event.rs:101）`{filepath, body}`；`Message`（event.rs:76）`{role, content}`。
+`Choice`（`crates/tabby-common/src/api/event.rs` · `struct Choice` `+0`）`{index, text}`；`Segments`（`crates/tabby-common/src/api/event.rs` · `struct Segments` `+0`）`{prefix, suffix?, clipboard?, git_url?, declarations?, filepath?}`；`Declaration`（`crates/tabby-common/src/api/event.rs` · `struct Declaration` `+0`）`{filepath, body}`；`Message`（`crates/tabby-common/src/api/event.rs` · `struct Message` `+0`）`{role, content}`。
 
 **OSS 日志器**（`crates/tabby/src/services/event.rs`）：
 
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```rust
-// event.rs:121  create_event_logger() -> EventService
+// `crates/tabby-common/src/api/event.rs` · `trait EventLogger` `+0`  create_event_logger() -> EventService
 pub fn create_event_logger() -> impl EventLogger + 'static { EventService }
-// event.rs:102  EventService (unit struct)
+// `crates/tabby-common/src/api/event.rs` · `struct Declaration` `+1`  EventService (unit struct)
 impl EventLogger for EventService {
     fn write(&self, x: LogEntry) {
         let json = match serdeconv::to_json_string(&x) {   // 104
@@ -344,48 +548,120 @@ impl EventLogger for EventService {
         }
     }
 }
-// event.rs:16  lazy_static WRITER: unbounded_channel<String>
+// `crates/tabby-common/src/api/event.rs` · `struct LogEventRequest` `+11`  lazy_static WRITER: unbounded_channel<String>
 //   tokio::spawn: loop { rx.recv → writer.write_line(content); None→break }
 //   + interval 5s → writer.flush()
-// event.rs:50  impl EventWriter
-// crates/tabby-common/src/api/event.rs:68  write_line: fname = "%Y-%m-%d.json" (Utc::now)
+// `crates/tabby-common/src/api/event.rs` · `enum Event` `+16`  impl EventWriter
+// `crates/tabby-common/src/api/event.rs` · `enum Event` `+34`  write_line: fname = "%Y-%m-%d.json" (Utc::now)
 //   文件名变 → flush 旧 → OpenOptions::new().create(true).append(true).open(dir.join(fname))
 //   → BufWriter; write_all(format!("{content}\n"))
-// event.rs:96  flush: 刷 BufWriter
+// `crates/tabby-common/src/api/event.rs` · `struct Segments` `+14`  flush: 刷 BufWriter
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```
 
-**关键点**：写盘是**异步批量**（channel + 5s flush），不是每事件 fsync；`write_line` 按天分片、追加写；目录 `<TABBY_ROOT>/events`（`path.rs:52` `events_dir()`）。
+**关键点**：写盘是**异步批量**（channel + 5s flush），不是每事件 fsync；`write_line` 按天分片、追加写；目录 `<TABBY_ROOT>/events`（`crates/tabby-common/src/path.rs` · `events_dir` `+0` `events_dir()`）。
 
 **补全事件记录点**（`crates/tabby/src/services/completion.rs`）：
 
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```rust
-// completion.rs:358  generate 内
+// `crates/tabby/src/services/completion.rs` · `impl CompletionService` · `generate` `+0`  generate 内
 self.logger.log(request.user.clone(), Event::Completion {
     completion_id, language, prompt, segments: segments.cloned().map(into),
     choices: vec![Choice { index: 0, text: generated_text }],
     user_agent,
 });
-// completion.rs:441  generate_next_edit_suggestion 内 同，segments: None
-// completion.rs:289  CompletionService 字段 logger: Arc<dyn EventLogger>
+// `crates/tabby/src/services/completion.rs` · `impl CompletionService` · `generate_next_edit_suggestion` `+0`  generate_next_edit_suggestion 内 同，segments: None
+// `crates/tabby/src/services/completion.rs` · `struct CompletionService` `+3`  CompletionService 字段 logger: Arc<dyn EventLogger>
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```
 
-**对话日志点**（`crates/tabby/src/routes/chat.rs:44`）：
+**对话日志点**（`crates/tabby/src/routes/chat.rs` · `chat_completions` `+0`）：
 
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```rust
-// chat.rs:44  #[instrument(skip(state, request))]  chat_completions
+// `crates/tabby/src/routes/chat.rs` · `chat_completions` `+0`  #[instrument(skip(state, request))]  chat_completions
 // 流错误: warn!("Error happens during chat completion: {}") + 500
 // OpenAIError::StreamError(content=="Stream ended") → break，否则 error!(...) + yield Err
-// chat.rs:83  state.logger.log(user, LoggerEvent::ChatCompletion{});
+// `crates/tabby/src/routes/chat.rs` · `chat_completions` `+39`  state.logger.log(user, LoggerEvent::ChatCompletion{});
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```
 
-`ChatState`（chat.rs:38）`{ chat_completion, logger }`。
+`ChatState`（`crates/tabby/src/routes/chat.rs` · `struct ChatState` `+0`）`{ chat_completion, logger }`。
 
 #### 2.3.4 事件日志——EE SQLite 链路
 
-`create_event_logger(db)`（`ee/tabby-webserver/src/service/event_logger.rs:12`）→ `DbEventLogger { db }`：
+`create_event_logger(db)`（`ee/tabby-webserver/src/service/event_logger.rs` · `create_event_logger` `+0`）→ `DbEventLogger { db }`：
 
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```rust
-// event_logger.rs:21  write
+// `ee/tabby-webserver/src/service/event_logger.rs` · `impl EventLogger` · `write` `+0`  write
 let event_json = serde_json::to_string_pretty(&entry.event)
     .unwrap_or_else(|_| { warn!("Failed to convert event {:?} to JSON", entry.event); return; });
 let user_id = entry.user.clone().map(get_user_id).unwrap_or(None);
@@ -403,19 +679,43 @@ match &entry.event {
     ChatCompletion => { let Some(user_id) = user_id else { return }; create_user_event(...); }
 }
 // run_in_background = tokio::spawn
-// get_user_id (event_logger.rs:16): ID::new(id).as_rowid().ok()
+// get_user_id (`ee/tabby-webserver/src/service/event_logger.rs` · `get_user_id` `+0`): ID::new(id).as_rowid().ok()
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```
 
 **user_events 表**（`ee/tabby-db/src/user_events.rs`）：`UserEventDAO { id, user_id, kind, created_at: DateTime<Utc>, payload: Vec<u8> }`；`create_user_event` L20 `INSERT INTO user_events(user_id, kind, created_at, payload)`；`list_user_events` L44（created_at 范围 + user_id IN，paged）；`delete_user_events_before_three_months` L77 `DELETE WHERE created_at < now-3months`。
 
 **user_completions 表**（`ee/tabby-db/src/user_completions.rs`）：`UserCompletionDAO { user_id, completion_id, language, views, selects, dismisses, created_at, updated_at }`；`create_user_completion` L34 `INSERT(user_id, completion_id, language, created_at)`；`add_to_user_completion` L58 `UPDATE SET views=views+?, selects=..., dismisses=..., updated_at=? WHERE completion_id=?`。
 
-**EventKind**（`ee/tabby-schema/src/schema/user_event.rs:9`）：`Completion, ChatCompletion, Select, View, Dismiss`。
+**EventKind**（`ee/tabby-schema/src/schema/user_event.rs` · `enum EventKind` `+0`）：`Completion, ChatCompletion, Select, View, Dismiss`。
 
 #### 2.3.5 `/v1/events` 路由
 
-`log_event`（`crates/tabby/src/routes/events.rs:28`）：
+`log_event`（`crates/tabby/src/routes/events.rs` · `log_event` `+0`）：
 
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```rust
 pub async fn log_event(
     State(logger): State<Arc<dyn EventLogger>>,
@@ -434,23 +734,35 @@ pub async fn log_event(
     logger.log(user.0, event);
     StatusCode::OK
 }
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```
 
-**`MaybeUser`**（`crates/tabby-common/src/axum.rs:7`）：`impl FromRequestParts` 读 `x-tabby-user`（`USER_HEADER_FIELD_NAME`，`constants.rs:1`），无头→`None`，非 UTF-8→`Err`。
+**`MaybeUser`**（`crates/tabby-common/src/axum.rs` · `struct MaybeUser` `+0`）：`impl FromRequestParts` 读 `x-tabby-user`（`USER_HEADER_FIELD_NAME`，`crates/tabby-common/src/constants.rs` · `Const:USER_HEADER_FIELD_NAME` `+0`），无头→`None`，非 UTF-8→`Err`。
 
 #### 2.3.6 指标 `/metrics`
 
-`routes::metrics::metrics`（`metrics.rs:6`）：`state.render()`。装配（`crates/tabby/src/routes/mod.rs:14` `run_app`）：`PrometheusMetricLayer::pair()` L15 → `api.layer(CorsLayer::permissive()).layer(prometheus_layer).route("/metrics", GET metrics)`。由 `axum::serve` 提供。
+`routes::metrics::metrics`（`crates/tabby/src/routes/metrics.rs` · `metrics` `+0`）：`state.render()`。装配（`crates/tabby/src/routes/mod.rs` · `run_app` `+0` `run_app`）：`PrometheusMetricLayer::pair()` L15 → `api.layer(CorsLayer::permissive()).layer(prometheus_layer).route("/metrics", GET metrics)`。由 `axum::serve` 提供。
 
 #### 2.3.7 匿名遥测
 
-`usage.rs`：`USAGE_API_ENDPOINT` L13 `"https://app.tabbyml.com/api/usage"`；`UsageTracker::new` L21 首启写 `usage_anonymous_id`（`path.rs:33` `usage_id_file()`=TABBY_ROOT/usage_anonymous_id）+ `InfoMessage` TELEMETRY + Welcome；`capture` L48 `POST {distinct_id, event, properties}.send().await.ok()`（错误忽略）；`TRACKER` lazy L74：`TABBY_DISABLE_USAGE_COLLECTION` 存在→None else Some；`pub capture` L84。`start_heartbeat`（serve.rs:370）`tokio::spawn` loop `capture("ServeHealth", &state)` + `sleep(3000s)`。
+`usage.rs`：`USAGE_API_ENDPOINT` L13 `"https://app.tabbyml.com/api/usage"`；`UsageTracker::new` L21 首启写 `usage_anonymous_id`（`crates/tabby-common/src/path.rs` · `usage_id_file` `+1` `usage_id_file()`=TABBY_ROOT/usage_anonymous_id）+ `InfoMessage` TELEMETRY + Welcome；`capture` L48 `POST {distinct_id, event, properties}.send().await.ok()`（错误忽略）；`TRACKER` lazy L74：`TABBY_DISABLE_USAGE_COLLECTION` 存在→None else Some；`pub capture` L84。`start_heartbeat`（`crates/tabby/src/serve.rs` · `start_heartbeat` `+0`）`tokio::spawn` loop `capture("ServeHealth", &state)` + `sleep(3000s)`。
 
 #### 2.3.8 llama-server stderr 收集
 
 `supervisor.rs`：spawn 循环读 stderr 行（跳过含 `GET /health`），`error_lines: VecDeque` cap 100；进程退出非 0 → `warn!("llama-server <{}> exited with status code {}, args: `{}`")`；`retry_count==0` → `eprintln` `Recent llama-cpp errors:` + 逐行；`analyze_error_message` 命中 → `InfoMessage("ERROR", BoldRed, solution).print()` + break。`retry_count>=5 && initial_time<60s` → `eprintln` fatal + `exit(1)`；否则 `retry_count+=1`、`warn!("Attempting to restart the llama-server...")`、sleep 1s、重启。`start()` L177：no_proxy 客户端 GET `/health` timeout 1s 循环直到成功。
 
-**`analyze_error_message`**（`supervisor.rs:200`）：`cudaMalloc` → CUDA 建议；`x86/x86_64` + `Illegal instruction` + 无 AVX2 → 下载兼容二进制建议。
+**`analyze_error_message`**（`crates/llama-cpp-server/src/supervisor.rs` · `analyze_error_message` `+0`）：`cudaMalloc` → CUDA 建议；`x86/x86_64` + `Illegal instruction` + 无 AVX2 → 下载兼容二进制建议。
 
 #### 2.3.9 下载进度条与完整性日志
 
@@ -460,23 +772,35 @@ pub async fn log_event(
 
 #### 2.3.10 终端提示与 spinner
 
-`terminal.rs`：`HeaderFormat`（BoldWhite/BoldBlue/BoldYellow/BoldRed/Blue）ANSI 前缀；`InfoMessage::new(header, fmt, lines)`；`print()`→`eprintln("\n{}\n")`；`to_string` 拼 `"  {header}\n\n" + "  " + lines`。`serve.rs:428` `try_run_spinner`：prod→`Spinner Dots "Starting..."` stdout `stop_on(rx)`；非 prod→`debug!("Starting server, this might take a few minutes...")`。`run_app`（`crates/tabby/src/routes/mod.rs:14`）打印 banner `📄 Version {env!("CARGO_PKG_VERSION")}` + `🚀 Listening at http://{address}`（`println!`）。
+`terminal.rs`：`HeaderFormat`（BoldWhite/BoldBlue/BoldYellow/BoldRed/Blue）ANSI 前缀；`InfoMessage::new(header, fmt, lines)`；`print()`→`eprintln("\n{}\n")`；`to_string` 拼 `"  {header}\n\n" + "  " + lines`。`crates/tabby/src/serve.rs` · `try_run_spinner` `+0` `try_run_spinner`：prod→`Spinner Dots "Starting..."` stdout `stop_on(rx)`；非 prod→`debug!("Starting server, this might take a few minutes...")`。`run_app`（`crates/tabby/src/routes/mod.rs` · `run_app` `+0`）打印 banner `📄 Version {env!("CARGO_PKG_VERSION")}` + `🚀 Listening at http://{address}`（`println!`）。
 
 ### 2.4 字段、转换、状态、持久化与响应
 
 | 数据 | 类型/格式 | 转换与持久化 | 锚点 |
 |---|---|---|---|
-| `LogEntry` | `{user: Option<String>, ts: u128, event: Event}` | OSS：`serdeconv::to_json_string`（JSONL）；EE：`event` 单独 `serde_json::to_string_pretty` | `event.rs:107` |
-| `ts` | u128 毫秒 | `SystemTime::now().duration_since(UNIX_EPOCH).as_millis()` | `event.rs:113` |
-| `user` | Option<String> | 来自 `x-tabby-user` 头；EE 转 rowid（`ID::new().as_rowid()`），无效→None | `axum.rs:7`, `event_logger.rs:16` |
-| `Event` 序列化 | snake_case + Option skip | 写文件/库时序列化；EE 存 `payload: Vec<u8>` | `event.rs:34` |
+| `LogEntry` | `{user: Option<String>, ts: u128, event: Event}` | OSS：`serdeconv::to_json_string`（JSONL）；EE：`event` 单独 `serde_json::to_string_pretty` | `crates/tabby-common/src/api/event.rs` · `struct LogEntry` `+0` |
+| `ts` | u128 毫秒 | `SystemTime::now().duration_since(UNIX_EPOCH).as_millis()` | `crates/tabby-common/src/api/event.rs` · `timestamp` `+0` |
+| `user` | Option<String> | 来自 `x-tabby-user` 头；EE 转 rowid（`ID::new().as_rowid()`），无效→None | `crates/tabby-common/src/axum.rs` · `struct MaybeUser` `+0`, `ee/tabby-webserver/src/service/event_logger.rs` · `get_user_id` `+0` |
+| `Event` 序列化 | snake_case + Option skip | 写文件/库时序列化；EE 存 `payload: Vec<u8>` | `crates/tabby-common/src/api/event.rs` · `enum Event` `+0` |
 | `user_events.payload` | `Vec<u8>` | 事件 JSON pretty 字节 | `user_events.rs` |
-| `user_completions` 计数 | i32 | `views/selects/dismisses` 递增 | `user_completions.rs:58` |
-| `/metrics` | Prometheus 文本 | `PrometheusHandle.render()` | `metrics.rs:6` |
-| 遥测 payload | JSON | `{distinct_id, event, properties}` POST | `usage.rs:84` |
+| `user_completions` 计数 | i32 | `views/selects/dismisses` 递增 | `ee/tabby-db/src/user_completions.rs` · `impl DbConn` · `add_to_user_completion` `+0` |
+| `/metrics` | Prometheus 文本 | `PrometheusHandle.render()` | `crates/tabby/src/routes/metrics.rs` · `metrics` `+0` |
+| 遥测 payload | JSON | `{distinct_id, event, properties}` POST | `crates/tabby-common/src/usage.rs` · `capture` `+0` |
 
 ### 2.5 开发图：日志系统结构（mermaid）
 
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```mermaid
 flowchart TD
     subgraph P["进程"]
@@ -514,6 +838,18 @@ flowchart TD
     HEART --> USAGE
     LLAMA -->|诊断+重启| analyze_error_message
     BAR -->|stderr| 终端
+```mermaid
+flowchart TB
+    S1["① 进程启动<br/>tabby serve / tabby download"] --> S2["② init_tracing_subscriber<br/>fmt layer（文件+行号）+ 可选 OTLP layer<br/>级别：prod=info / 非prod=debug，RUST_LOG 追加覆盖"]
+    S2 --> S3["③ 各组件运行时打 tracing 日志<br/>info / warn / error / debug"]
+    S3 --> C1["Config 缺失 → debug &quot;using default config&quot;"]
+    S3 --> C2["覆盖模型 → warn &quot;Overriding completion model...&quot;"]
+    S3 --> C3["embedding 关闭 → warn &quot;Embedding service is disabled...&quot;"]
+    S3 --> C4["无仓库 → warn &quot;No repositories configured...&quot;"]
+    S3 --> C5["子进程重启 → warn &quot;llama-server ... exited ...&quot;"]
+    S3 --> S4["④ 事件日志：POST /v1/events<br/>view / select / dismiss"]
+    S3 --> S5["⑤ 指标：/metrics<br/>匿名遥测：usage::capture"]
+    S3 --> S6["⑥ 进程退出：OtelGuard drop → OTLP flush"]
 ```
 
 ### 2.6 分支、失败处理与必须保持的规则
@@ -580,16 +916,16 @@ flowchart TD
 | 结论 | 核验方式 | 结果 |
 |---|---|---|
 | fmt layer 恒开、无文件 sink | 读 `otel.rs` + grep `tracing_appender` | ✅ 无 `tracing_appender` |
-| `RUST_LOG` 追加逻辑 | 读 `otel.rs:76-78` | ✅ |
-| 默认级别两臂 | 读 `otel.rs:70-74` | ✅ |
+| `RUST_LOG` 追加逻辑 | 读 `crates/tabby/src/otel.rs` · `init_tracing_subscriber` `+24` | ✅ |
+| 默认级别两臂 | 读 `crates/tabby/src/otel.rs` · `init_tracing_subscriber` `+18` | ✅ |
 | 事件 `type` 白名单 + 400 | 读 `routes/events.rs` | ✅ |
 | OSS JSONL 5s flush 批量 | 读 `services/event.rs` | ✅ |
 | EE 两表写入 | 读 `ee/tabby-webserver/src/service/event_logger.rs` | ✅ |
-| `user_completions` 计数递增 | 读 `user_completions.rs:58` | ✅ |
-| `x-tabby-user` 头 | 读 `constants.rs:1` + `axum.rs:7` | ✅ |
+| `user_completions` 计数递增 | 读 `ee/tabby-db/src/user_completions.rs` · `impl DbConn` · `add_to_user_completion` `+0` | ✅ |
+| `x-tabby-user` 头 | 读 `crates/tabby-common/src/constants.rs` · `Const:USER_HEADER_FIELD_NAME` `+0` + `crates/tabby-common/src/axum.rs` · `struct MaybeUser` `+0` | ✅ |
 | llama stderr 100 行 + 诊断 | 读 `supervisor.rs` | ✅ |
-| 下载进度条 <1MiB 静默 | 读 `bar.rs:94` | ✅ |
-| 遥测端点 + 可关闭 | 读 `usage.rs:13,74` | ✅ |
+| 下载进度条 <1MiB 静默 | 读 `crates/aim-downloader/src/bar.rs` · `impl WrappedBar` · `set_length` `+0` | ✅ |
+| 遥测端点 + 可关闭 | 读 `crates/tabby-common/src/usage.rs` · `Const:USAGE_API_ENDPOINT` `+0` | ✅ |
 
 > 注：事件日志文件与 `/metrics` 的**运行期行为**本机已通过 `curl /v1/health` 与 `curl /metrics` 验证（`docs/readme.md` 记录端口 9080 实例）；事件文件本机 `~/data/tabby/data/events/` 存在。未在本机验证 EE 分支（本机是 OSS 构建）。
 
@@ -677,6 +1013,6 @@ flowchart TD
 ## 4. 加深门禁自检（成稿前四维）
 
 - **新手能学会**：§0.1 用一张「四通道」表先讲清这个项目有哪几类日志、各自记什么、怎么读；§1 用生产流程与真实例子（终端日志、事件 JSONL、EE 表、`/metrics`、llama 诊断）展示「怎么用、会得到什么」。
-- **高手能参考**：§2.3 逐条给符号+偏移锚点到函数体（`otel.rs:52` 初始化、`event.rs:105` 序列化、`event_logger.rs:21` 四分支入库、`supervisor.rs` stderr 收集、`bar.rs:94` 静默）；§2.6 给 10 条「必须保持的规则」。
+- **高手能参考**：§2.3 逐条给符号+偏移锚点到函数体（`crates/tabby/src/otel.rs` · `init_tracing_subscriber` `+0` 初始化、`crates/tabby-common/src/api/event.rs` · `struct LogEntry` `+0` 序列化、`ee/tabby-webserver/src/service/event_logger.rs` · `impl EventLogger` · `write` `+0` 四分支入库、`supervisor.rs` stderr 收集、`crates/aim-downloader/src/bar.rs` · `impl WrappedBar` · `set_length` `+0` 静默）；§2.6 给 10 条「必须保持的规则」。
 - **业务讲得细**：§1.1-1.4 讲清事件日志的真实入口（`/v1/events` + `x-tabby-user`）、三种 type 的行为与失败表现（未知 type→400）、无用户时 EE 丢弃、重复上报累加计数、5s flush 延迟。
 - **技术讲得细**：§2.4 字段表（`LogEntry`/`ts`/`user`/`payload`/计数）、§2.7 通道对照表；§2.3 讲清 OSS 与 EE 两条链路的差异、`RUST_LOG` 追加 vs 覆盖、默认级别两臂。

@@ -4,20 +4,30 @@
 
 | 专题 | 一句话定位 | 代码基准 | 状态 |
 |---|---|---|---|
-| [日志相关](topic-logging.md) | 四条并行日志通道：结构化日志(tracing)、事件日志(/v1/events)、Prometheus 指标、匿名遥测，外加子进程 stderr/下载进度条 | `adrian@fa25b1cf` | 完成 |
-| [MCP 代码搜索服务](topic-mcp-server.md) | 把每个 `[[repositories]]` 暴露成 `/mcp/{slug}` 端点：token 门禁、四个工具（找文件/正则/读 HEAD/语义搜）、响应预算、`source_id` 与索引对齐 | `adrian@3424897` | 完成 |
-| [serve 启动流程](topic-serve-startup.md) | `tabby serve` 从命令行解析到监听端口的启动链路与各子服务装配 | 见文首 | 完成 |
-| [一次对话的完整生命周期](topic-chat-lifecycle.md) | 用户发一条对话消息后，从接收请求到流式输出的服务、检索、鉴权、持久化全链路（OSS 直通 vs EE Answer Engine 双视角） | 当前工作区 HEAD | 完成 |
-| [模型下载](topic-model-download.md) | 模型文件的下载、校验与缓存落盘机制 | 见文首 | 完成 |
-| [数据库与存储相关操作](topic-database-storage.md) | 全部数据持久化面：EE SQLite（连接/迁移/备份/27 DAO/事务/缓存）、事件双写(文件 JSONL + 库)、tantivy 索引、进程内缓存、落盘文件；**含「本项目无 Redis」的查证结论** | `adrian@c015098b` | 完成 |
-| [llama-server](topic-llama-server.md) | `llama-server` 二进制的生成/编译（build.rs 驱动 CMake 编译 vendored llama.cpp 子模块）/发布打包，到运行期拉起子进程、本地 HTTP 调用、看护自愈与释放的完整链路 | `adrian@c015098b` | 完成 |
+| [日志相关](topic-logging.md) | 四条并行日志通道：结构化日志(tracing)、事件日志(/v1/events)、Prometheus 指标、匿名遥测，外加子进程 stderr/下载进度条 | `adrian@7d7bf73` | 完成 |
+| [MCP 代码搜索服务](topic-mcp-server.md) | 把每个 `[[repositories]]` 暴露成 `/mcp/{slug}` 端点：token 门禁、四个工具（找文件/正则/读 HEAD/语义搜）、响应预算、`source_id` 与索引对齐 | `adrian@7d7bf73` | 完成 |
+| [serve 启动流程](topic-serve-startup.md) | `tabby serve` 从命令行解析到监听端口的启动链路与各子服务装配 | `adrian@7d7bf73` | 完成 |
+| [一次对话的完整生命周期](topic-chat-lifecycle.md) | 用户发一条对话消息后，从接收请求到流式输出的服务、检索、鉴权、持久化全链路（OSS 直通 vs EE Answer Engine 双视角） | `adrian@7d7bf73` | 完成 |
+| [模型下载](topic-model-download.md) | 模型文件的下载、校验与缓存落盘机制 | `adrian@7d7bf73` | 完成 |
+| [数据库与存储相关操作](topic-database-storage.md) | 全部数据持久化面：EE SQLite（连接/迁移/备份/27 DAO/事务/缓存）、事件双写(文件 JSONL + 库)、tantivy 索引、进程内缓存、落盘文件；**含「本项目无 Redis」的查证结论** | `adrian@7d7bf73` | 完成 |
+| [llama-server](topic-llama-server.md) | `llama-server` 二进制的生成/编译（build.rs 驱动 CMake 编译 vendored llama.cpp 子模块）/发布打包，到运行期拉起子进程、本地 HTTP 调用、看护自愈与释放的完整链路 | `adrian@7d7bf73` | 完成 |
 
 ## 速览：数据库与存储专题
 
-- **没有 Redis**——全仓库唯一 `Redis` 字符串是网页爬虫种子 URL（`preset_web_documents_data.rs:30`），非客户端依赖；"缓存/KV"由进程内 `cached` crate + SQLite 承担。
-- **SQLite 仅 EE 有**：`DbConn::new`（`ee/tabby-db/src/lib.rs:165`）开 WAL 池（max 64），开库前先做迁移校验式备份（`backup_db:192`），再跑编译期嵌入的 49 组迁移（`init_db:226`），建出 **24 张业务表 / 27 个 DAO / 167 个 pub 函数**。
-- **事件 EE 下双写**：`ComposedLogger`（`crates/tabby-common/src/api/event.rs:145`）把同一事件同时写 `events/YYYY-MM-DD.json`（OSS 文件路，5s 批量刷盘）和 `user_events`/`user_completions` 表（EE 库路，异步单发）。
-- **数据库有"另一侧"——后台定时清理**：`@hourly` → `DbMaintenanceJob`（`background_job/db.rs:18`）定期删过期令牌、3 个月前任务/事件、7 天前临时线程。
+- **没有 Redis**——全仓库唯一 `Redis` 字符串是网页爬虫种子 URL（`ee/tabby-webserver/src/service/preset_web_documents_data.rs` · `Const:PRESET_WEB_DOCUMENTS_DATA` `+29`），非客户端依赖；"缓存/KV"由进程内 `cached` crate + SQLite 承担。
+- **SQLite 仅 EE 有**：`DbConn::new`（`ee/tabby-db/src/lib.rs` · `impl DbConn` · `new` `+0`）开 WAL 池（max 64），开库前先做迁移校验式备份（`backup_db:192`），再跑编译期嵌入的 49 组迁移（`init_db:226`），建出 **26 张业务表 / 27 个 DAO / 167 个 pub 函数**。
+- **事件 EE 下双写**：`ComposedLogger`（`crates/tabby-common/src/api/event.rs` · `impl EventLogger` · `write` `+0`）把同一事件同时写 `events/YYYY-MM-DD.json`（OSS 文件路，5s 批量刷盘）和 `user_events`/`user_completions` 表（EE 库路，异步单发）。
+- **数据库有"另一侧"——后台定时清理**：`@hourly` → `DbMaintenanceJob`（`ee/tabby-webserver/src/service/background_job/db.rs` · `impl DbMaintenanceJob` · `cron` `+0`）定期删过期令牌、3 个月前任务/事件、7 天前临时线程。
 - **ingested 文档 DB 是真源**：body/status/TTL 存 `ingested_documents` 表，tantivy 只存可检索视图，status 由后台任务回写 DB。
 - **索引不是 SQL 表**：代码/文档可检索内容存 tantivy 段文件于 `<TABBY_ROOT>/index/`，由 EE 后台任务按活跃 `source_id` 做 GC。
 - **配置/模型清单是非原子覆盖写**（无 temp-file-then-rename），中途断电可能留半截文件；库文件则有 WAL + 迁移前备份保护。
+
+
+## rustRover
+
+```
+env:  TABBY_DISABLE_USAGE_COLLECTION=1;TABBY_ROOT=/Users/vincent/data/tabby/data;TABBY_EMBEDDING_ENABLED=yes
+
+command:  run --package tabby --bin tabby -- download --model Qwen2.5-Coder-1.5B
+command: run --package tabby --bin tabby -- serve --device metal --model Qwen2.5-Coder-1.5B --chat-model Qwen2.5-Coder-1.5B-Instruct --port 9080
+```

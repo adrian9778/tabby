@@ -1,6 +1,6 @@
 # 专题：`serve` 启动过程（从命令行参数到 HTTP 服务监听）
 
-> **代码基准**：`adrian@3424897`（2026-12-13 复核；相对 `fa25b1cf` 的差异是 MCP 挂载多了 `TABBY_MCP_TOKEN` 门禁，见 §2.3 与 [MCP 代码搜索服务](topic-mcp-server.md)）。
+> **代码基准**：`adrian@7d7bf73`（2026-12-17 复核；相对 `3424897` 无源码改动，仅推进基准；MCP 挂载带 `TABBY_MCP_TOKEN` 门禁，见 §2.3 与 [MCP 代码搜索服务](topic-mcp-server.md)）。
 > **范围**：覆盖 `tabby serve` 从进程启动、配置加载、日志/OTel 初始化、模型权重下载与 llama.cpp 子进程拉起、embedding/代码检索/补全/对话各服务装配、路由挂载、到 HTTP 服务开始监听的**完整顺序**，以及其中每一步的前置条件、分支、失败表现与重试/退出策略。**不覆盖**：`tabby download` 子命令（见 `topic-model-download`）、请求到达后的推理路径（补全/对话/事件日志如何被处理）、索引与代码检索的增量更新、Web UI 与 `/mcp/*` 各端点内部逻辑。
 > **术语约定**：EE = 企业版（`cargo build --features ee`，对应 `tabby_webserver` crate）；Local 模型 = `ModelConfig::Local`（本地 GGUF）；Http 模型 = `ModelConfig::Http`（外接 OpenAI 兼容 API）；llama-server = llama.cpp 提供的推理子进程；`prod` feature = 生产构建特性（`cfg!(feature = "prod")`），影响日志级别与启动 spinner；TABBY_ROOT = 数据根目录（默认 `~/.tabby`，可用 `TABBY_ROOT` 环境变量覆盖）。
 
@@ -42,7 +42,7 @@
 | `config.toml` | 输入 | 位于 `$TABBY_ROOT/config.toml`；不存在则用默认配置 |
 | IDE/编辑器扩展、MCP 客户端、curl | 调用方 | 服务起来后打 `/v1/...` 与 `/mcp/*` |
 
-**真实入口**（唯一）：命令行 `tabby serve [OPTIONS]`。子命令解析在 `crates/tabby/src/main.rs:27-33`，`ServeArgs` 在 `crates/tabby/src/serve.rs:83-115`。
+**真实入口**（唯一）：命令行 `tabby serve [OPTIONS]`。子命令解析在 `crates/tabby/src/main.rs` · `enum Commands` `+0`，`ServeArgs` 在 `crates/tabby/src/serve.rs` · `struct ApiDoc` `+2`。
 
 **前置条件**：
 
@@ -51,7 +51,7 @@
 3. 用 Local 模型时，权重要么已下载，要么网络可拉到注册表（`https://raw.githubusercontent.com/<registry>/registry-tabby/main/models.json`）。
 4. 端口可绑定（默认 `0.0.0.0:8080`）；若同时有多个 Local 模型，需要 `30888..40000` 里有足够多空闲端口。
 
-**命令参数**（`serve.rs:84-115`）：
+**命令参数**（`crates/tabby/src/serve.rs` · `struct ServeArgs` `+0`）：
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
@@ -202,19 +202,19 @@ curl -s http://127.0.0.1:9080/metrics       # → Prometheus 指标
 
 | 层 | 符号 | 位置 |
 |---|---|---|
-| 主入口 | `main` | `crates/tabby/src/main.rs:53` |
-| 子命令分发 | `Commands::Serve` | `crates/tabby/src/main.rs:71` |
-| serve 编排 | `serve::main` | `crates/tabby/src/serve.rs:117` |
-| 日志/OTel | `otel::init_tracing_subscriber` | `crates/tabby/src/otel.rs:52` |
-| 配置加载 | `Config::load` | `crates/tabby-common/src/config.rs:42` |
-| 模型下载 | `download_model_if_needed` | `crates/tabby/src/services/model/mod.rs:83` |
-| llama 子进程 | `LlamaCppSupervisor::new` | `crates/llama-cpp-server/src/supervisor.rs:24` |
-| 补全/对话装配 | `create_completion_service_and_chat` | `crates/tabby/src/services/completion.rs:538` |
-| 路由装配 | `api_router` | `crates/tabby/src/serve.rs:251` |
-| 心跳 | `start_heartbeat` | `crates/tabby/src/serve.rs:370` |
-| HTTP 启动 | `run_app` | `crates/tabby/src/routes/mod.rs:14` |
+| 主入口 | `main` | `crates/tabby/src/main.rs` · `main` `+0` |
+| 子命令分发 | `Commands::Serve` | `crates/tabby/src/main.rs` · `main` `+17` |
+| serve 编排 | `serve::main` | `crates/tabby/src/serve.rs` · `main` `+0` |
+| 日志/OTel | `otel::init_tracing_subscriber` | `crates/tabby/src/otel.rs` · `init_tracing_subscriber` `+0` |
+| 配置加载 | `Config::load` | `crates/tabby-common/src/config.rs` · `impl Config` · `load` `+0` |
+| 模型下载 | `download_model_if_needed` | `crates/tabby/src/services/model/mod.rs` · `download_model_if_needed` `+0` |
+| llama 子进程 | `LlamaCppSupervisor::new` | `crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+0` |
+| 补全/对话装配 | `create_completion_service_and_chat` | `crates/tabby/src/services/completion.rs` · `create_completion_service_and_chat` `+0` |
+| 路由装配 | `api_router` | `crates/tabby/src/serve.rs` · `api_router` `+0` |
+| 心跳 | `start_heartbeat` | `crates/tabby/src/serve.rs` · `start_heartbeat` `+0` |
+| HTTP 启动 | `run_app` | `crates/tabby/src/routes/mod.rs` · `run_app` `+0` |
 
-**测试**：`completion.rs:567+` 有 `#[cfg(test)]` 模块（请求解析/语言检测等单测）；启动主链路本身无集成测试（`serve.rs` 无 `#[test]`），靠 `health` 与 `models` 的 handler 单测覆盖。
+**测试**：`crates/tabby/src/services/completion.rs` · `mod tests` `+0` + 有 `#[cfg(test)]` 模块（请求解析/语言检测等单测）；启动主链路本身无集成测试（`serve.rs` 无 `#[test]`），靠 `health` 与 `models` 的 handler 单测覆盖。
 
 ### 2.2 技术前置条件：配置、依赖、初始化、权限与数据
 
@@ -228,15 +228,15 @@ curl -s http://127.0.0.1:9080/metrics       # → Prometheus 指标
 
 | 变量 | 作用 | 位置 |
 |---|---|---|
-| `TABBY_ROOT` | 数据根目录（默认 `~/.tabby`） | `path.rs:5-11` |
-| `TABBY_MODEL_CACHE_ROOT` | 模型缓存根（默认 `TABBY_ROOT/models`） | `path.rs:12-13` |
-| `TABBY_EMBEDDING_ENABLED` | `yes` 才启用 embedding 服务 | `config.rs:156-161` |
-| `TABBY_DISABLE_USAGE_COLLECTION` | 非空即关闭匿名用量上报 | `usage.rs:75-80` |
-| `RUST_LOG` | 追加到默认日志级别（`{dirs},{env}`） | `otel.rs:76-78` |
-| `LLAMA_CPP_N_THREADS` | 传给 llama-server `-t` | `supervisor.rs:69-71` |
-| `LLAMA_CPP_N_GPU_LAYERS` | 覆盖 GPU 层数（否则 9999/0） | `main.rs:94-99` |
-| `LLAMA_CPP_FAST_ATTENTION` | 存在即 `-fa` | `main.rs:104` |
-| `LLAMA_CPP_EMBEDDING_N_UBATCH_SIZE` | embedding ubatch（默认 4096） | `supervisor.rs:80-82` |
+| `TABBY_ROOT` | 数据根目录（默认 `~/.tabby`） | `ee/tabby-webserver/src/path.rs` · `tabby_ee_root` `+0` |
+| `TABBY_MODEL_CACHE_ROOT` | 模型缓存根（默认 `TABBY_ROOT/models`） | `ee/tabby-webserver/src/path.rs` · `db_file` `+3` |
+| `TABBY_EMBEDDING_ENABLED` | `yes` 才启用 embedding 服务 | `crates/tabby-common/src/config.rs` · `is_embedding_service_enabled` `+0` |
+| `TABBY_DISABLE_USAGE_COLLECTION` | 非空即关闭匿名用量上报 | `crates/tabby-common/src/usage.rs` · `Const:ref` `+0` |
+| `RUST_LOG` | 追加到默认日志级别（`{dirs},{env}`） | `crates/tabby/src/otel.rs` · `init_tracing_subscriber` `+24` |
+| `LLAMA_CPP_N_THREADS` | 传给 llama-server `-t` | `crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+44` |
+| `LLAMA_CPP_N_GPU_LAYERS` | 覆盖 GPU 层数（否则 9999/0） | `crates/tabby/src/main.rs` · `to_local_config` `+1` |
+| `LLAMA_CPP_FAST_ATTENTION` | 存在即 `-fa` | `crates/tabby/src/main.rs` · `to_local_config` `+11` |
+| `LLAMA_CPP_EMBEDDING_N_UBATCH_SIZE` | embedding ubatch（默认 4096） | `crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+55` |
 | `SERPER_API_KEY` | (EE) 启用 Serper 搜索 | `webserver.rs` |
 
 **目录结构**（启动时建立/使用）：
@@ -255,10 +255,10 @@ TABBY_ROOT/
 
 ### 2.3 真实调用链与关键源码锚点
 
-主链路（`serve.rs::main`，`serve.rs:117-233`）逐行：
+主链路（`serve.rs::main`，`crates/tabby/src/serve.rs` · `main` `+0`）逐行：
 
 ```rust
-// serve.rs:117-233  (核心顺序，非逐字)
+// `crates/tabby/src/serve.rs` · `main` `+0`  (核心顺序，非逐字)
 let config = merge_args(config, args);                 // 118 参数覆盖配置
 load_model(&config).await;                             // 120 模型下载前置
 let tx = try_run_spinner();                            // 122 生产构建才显示 spinner
@@ -287,32 +287,32 @@ run_app(api, Some(ui), args.host, args.port).await                      // 232
 
 各关键函数：
 
-**`Config::load`**（`config.rs:42-89`）：文件不存在→`Ok(Default)`；解析失败→`context("Config file '{}' is not valid")` 由 `main` 的 `expect` 炸掉；`validate_dirs` 失败→警告+回退默认；`validate_config` 失败→警告+`exit(1)`。
+**`Config::load`**（`crates/tabby-common/src/config.rs` · `impl Config` · `load` `+0`）：文件不存在→`Ok(Default)`；解析失败→`context("Config file '{}' is not valid")` 由 `main` 的 `expect` 炸掉；`validate_dirs` 失败→警告+回退默认；`validate_config` 失败→警告+`exit(1)`。
 
-**`merge_args`**（`serve.rs:405-426`）：`--model` 覆盖 `model.completion`（若原来有则 `warn "Overriding completion model from config.toml..."`）；`--chat-model` 同理。都用 `to_local_config(model, parallelism, device)` 构造 `ModelConfig::Local`。
+**`merge_args`**（`crates/tabby/src/serve.rs` · `merge_args` `+0`）：`--model` 覆盖 `model.completion`（若原来有则 `warn "Overriding completion model from config.toml..."`）；`--chat-model` 同理。都用 `to_local_config(model, parallelism, device)` 构造 `ModelConfig::Local`。
 
-**`to_local_config`**（`main.rs:93-106`）：`num_gpu_layers = device!=Cpu ? (env LLAMA_CPP_N_GPU_LAYERS 或 9999) : 0`；`enable_fast_attention = Some(LLAMA_CPP_FAST_ATTENTION 是否存在)`。
+**`to_local_config`**（`crates/tabby/src/main.rs` · `to_local_config` `+0`）：`num_gpu_layers = device!=Cpu ? (env LLAMA_CPP_N_GPU_LAYERS 或 9999) : 0`；`enable_fast_attention = Some(LLAMA_CPP_FAST_ATTENTION 是否存在)`。
 
-**`load_model`**（`serve.rs:235-249`）：completion/chat 槽位若 `Local` → `download_model_if_needed(model_id, kind)`；embedding 若启用且 `Local` → 同样。
+**`load_model`**（`crates/tabby/src/serve.rs` · `load_model` `+0`）：completion/chat 槽位若 `Local` → `download_model_if_needed(model_id, kind)`；embedding 若启用且 `Local` → 同样。
 
-**`download_model_if_needed`**（`model/mod.rs:83-89`）：`fs::metadata(model)` 成功→`info "Loading model from local path {model}"` 跳过；否则 `download_model(model, true, Some(kind))`（详见 `topic-model-download`）。
+**`download_model_if_needed`**（`crates/tabby/src/services/model/mod.rs` · `download_model_if_needed` `+0`）：`fs::metadata(model)` 成功→`info "Loading model from local path {model}"` 跳过；否则 `download_model(model, true, Some(kind))`（详见 `topic-model-download`）。
 
-**`create_completion_service_and_chat`**（`completion.rs:538-565`）：`model::load_code_generation_and_chat(completion, chat)` → 得到 `code_generation/completion_stream/chat/prompt`；`code_generation` 有值才建 `CompletionService::new(config, code_generation, code, logger, prompt.unwrap_or_else(panic "Prompt template is required for code completion").prompt_template)`。注意：**Http 补全模型没有 prompt_template 会 panic**。
+**`create_completion_service_and_chat`**（`crates/tabby/src/services/completion.rs` · `create_completion_service_and_chat` `+0`）：`model::load_code_generation_and_chat(completion, chat)` → 得到 `code_generation/completion_stream/chat/prompt`；`code_generation` 有值才建 `CompletionService::new(config, code_generation, code, logger, prompt.unwrap_or_else(panic "Prompt template is required for code completion").prompt_template)`。注意：**Http 补全模型没有 prompt_template 会 panic**。
 
-**`model::load_code_generation_and_chat`**（`model/mod.rs:13-28`）→ **`load_completion_and_chat`**（`model/mod.rs:30-81`）：
-- 补全+对话**都是 Local** → `llama_cpp_server::create_completion_and_chat(completion, chat)`（两者共享同一个 llama-server 实例，`llama-cpp-server/src/lib.rs:220-265`）。
+**`model::load_code_generation_and_chat`**（`crates/tabby/src/services/model/mod.rs` · `load_code_generation_and_chat` `+0`）→ **`load_completion_and_chat`**（`crates/tabby/src/services/model/mod.rs` · `load_completion_and_chat` `+0`）：
+- 补全+对话**都是 Local** → `llama_cpp_server::create_completion_and_chat(completion, chat)`（两者共享同一个 llama-server 实例，`crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+0`）。
 - 否则 per-slot：`Http` → `http_api_bindings::create/create_chat`；`Local` → `create_completion/create_chat_completion`。
 
-**`LlamaCppSupervisor`**（`supervisor.rs:24-171`）关键点：
-- `new`：`find_binary_name()`（`supervisor.rs:224-245`：先看当前 exe 同目录 `llama-server*`，再看 `which("llama-server")`；找不到→`panic "Failed to locate llama-server binary..."`）；`get_available_port()`（`supervisor.rs:247-251`：`30888..40000` 找可 bind 的端口）。
+**`LlamaCppSupervisor`**（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+0`）关键点：
+- `new`：`find_binary_name()`（`crates/llama-cpp-server/src/supervisor.rs` · `find_binary_name` `+0`：先看当前 exe 同目录 `llama-server*`，再看 `which("llama-server")`；找不到→`panic "Failed to locate llama-server binary..."`）；`get_available_port()`（`crates/llama-cpp-server/src/supervisor.rs` · `get_available_port` `+0`：`30888..40000` 找可 bind 的端口）。
 - spawn 循环：`Command(llama-server) -m <model> --cont-batching --port <port> -np <parallelism> --ctx-size <ctx_size>`，`kill_on_drop(true)`，stderr piped、stdout null；`LLAMA_CPP_N_THREADS`→`-t`；`num_gpu_layers>0`→`-ngl`；embedding→`--embedding --ubatch-size`；`chat_template`→`--chat-template`；`enable_fast_attention`→`-fa`。
-- 读 stderr 收集最近 100 行（排除 `GET /health` 行）；进程退出非 0 → 打印警告 +（首轮）`Recent llama-cpp errors:` + 建议（`analyze_error_message`，`supervisor.rs:200-222`：`cudaMalloc`→CUDA 建议；x86 无 AVX2 + `Illegal instruction`→下载兼容二进制建议）；若 `retry_count>=5 && initial_time<60s` → `eprintln` 致命错误 + `exit(1)`；否则 `retry_count++`、sleep 1s、重启。
-- `start()`（`supervisor.rs:177-197`）：`reqwest` `no_proxy` 客户端 GET `http://127.0.0.1:<port>/health`，超时 1s，未成功每 1s 重试直到成功。
-- `Drop`：`handle.abort()`（`supervisor.rs:257-261`）。
+- 读 stderr 收集最近 100 行（排除 `GET /health` 行）；进程退出非 0 → 打印警告 +（首轮）`Recent llama-cpp errors:` + 建议（`analyze_error_message`，`crates/llama-cpp-server/src/supervisor.rs` · `analyze_error_message` `+0`：`cudaMalloc`→CUDA 建议；x86 无 AVX2 + `Illegal instruction`→下载兼容二进制建议）；若 `retry_count>=5 && initial_time<60s` → `eprintln` 致命错误 + `exit(1)`；否则 `retry_count++`、sleep 1s、重启。
+- `start()`（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `start` `+0`）：`reqwest` `no_proxy` 客户端 GET `http://127.0.0.1:<port>/health`，超时 1s，未成功每 1s 重试直到成功。
+- `Drop`：`handle.abort()`（`crates/llama-cpp-server/src/supervisor.rs` · `impl Drop` · `drop` `+0`）。
 
-**事件日志器**（`services/event.rs`）：`create_event_logger`（`event.rs:121`）→ `EventService::new(events_dir)`（`event.rs:51`，写 `TABBY_ROOT/events/`）。
+**事件日志器**（`services/event.rs`）：`create_event_logger`（`crates/tabby/src/services/event.rs` · `create_event_logger` `+0`）→ `EventService::new(events_dir)`（`crates/tabby/src/services/event.rs` · `impl EventWriter` · `new` `+0`，写 `TABBY_ROOT/events/`）。
 
-**`api_router`**（`serve.rs:251-368`）路由装配表：
+**`api_router`**（`crates/tabby/src/serve.rs` · `api_router` `+0`）路由装配表：
 
 | 路径 | 方法 | 有值时 | 无值时 |
 |---|---|---|---|
@@ -326,15 +326,15 @@ run_app(api, Some(ui), args.host, args.port).await                      // 232
 | `/mcp/*` | 各种 | `tabby_mcp_server::routes(config, code)` | 仅当 `TABBY_MCP_TOKEN` 已设置且 `repositories` 非空；code=None 时少 `semantic_search` |
 | `/metrics` | GET | Prometheus | — |
 
-挂载前的两个 `warn`（`crates/tabby/src/serve.rs:355-360`）：`code.is_none()` → "Embedding service is disabled: MCP `semantic_search` is not available"；`config.repositories.is_empty()` → "No repositories configured: MCP code search endpoints are not mounted"。注意这两条只是提示：**端点是否真的挂上还取决于 `TABBY_MCP_TOKEN`**——`routes+0` 里 `env::var("TABBY_MCP_TOKEN")` 失败会再打一条 `TABBY_MCP_TOKEN is unset: MCP code search endpoints are disabled` 并返回空 `Router`。因此「repositories 非空但没设 token」时仍然访问不到 `/mcp/*`（404），详见 [MCP 代码搜索服务](topic-mcp-server.md)。
+挂载前的两个 `warn`（`crates/tabby/src/serve.rs` · `api_router` `+104`）：`code.is_none()` → "Embedding service is disabled: MCP `semantic_search` is not available"；`config.repositories.is_empty()` → "No repositories configured: MCP code search endpoints are not mounted"。注意这两条只是提示：**端点是否真的挂上还取决于 `TABBY_MCP_TOKEN`**——`routes+0` 里 `env::var("TABBY_MCP_TOKEN")` 失败会再打一条 `TABBY_MCP_TOKEN is unset: MCP code search endpoints are disabled` 并返回空 `Router`。因此「repositories 非空但没设 token」时仍然访问不到 `/mcp/*`（404），详见 [MCP 代码搜索服务](topic-mcp-server.md)。
 
-**`run_app`**（`crates/tabby/src/routes/mod.rs:14-53`）：`PrometheusMetricLayer::pair` → `api.layer(CorsLayer::permissive()).layer(prometheus).route("/metrics", ...)` → 合并 `ui` → 打印 banner（`📄 Version {env!("CARGO_PKG_VERSION")}`、`🚀 Listening at http://{address}`）→ `TcpListener::bind(address).await.unwrap()` → `axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap_or_else(|err| fatal!("Error happens during serving: {err}"))`。
+**`run_app`**（`crates/tabby/src/routes/mod.rs` · `run_app` `+0`）：`PrometheusMetricLayer::pair` → `api.layer(CorsLayer::permissive()).layer(prometheus).route("/metrics", ...)` → 合并 `ui` → 打印 banner（`📄 Version {env!("CARGO_PKG_VERSION")}`、`🚀 Listening at http://{address}`）→ `TcpListener::bind(address).await.unwrap()` → `axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap_or_else(|err| fatal!("Error happens during serving: {err}"))`。
 
-**`start_heartbeat`**（`serve.rs:370-385`）：新建 `HealthState`，`tokio::spawn` 循环 `usage::capture("ServeHealth", &state)` + `sleep(3000s)`（约 50 分钟一次）。
+**`start_heartbeat`**（`crates/tabby/src/serve.rs` · `start_heartbeat` `+0`）：新建 `HealthState`，`tokio::spawn` 循环 `usage::capture("ServeHealth", &state)` + `sleep(3000s)`（约 50 分钟一次）。
 
 ### 2.4 健康检查的模型状态如何构成
 
-`health::HealthState::new`（`services/health.rs:102-143`）：
+`health::HealthState::new`（`crates/tabby/src/services/health.rs` · `impl HealthState` · `new` `+0`）：
 - 读 `sysinfo` 的 CPU 信息；`nvml` 初始化失败→空（无 GPU 信息）。
 - `models = ModelsHealth::from(model_config)`：遍历 `completion`/`chat`/`embedding` 槽位；`Local` 则填 `device`（补全用 `args.device`，对话用 `chat_device`，embedding 固定 `Cpu`）+ `cuda_devices`（若 `device!=Cpu` 且 nvml 有值）。
 - `Version` 来自 `VERGEN_*` 编译时环境变量（`rustc_version`/`git_sha`）。
@@ -443,23 +443,23 @@ sequenceDiagram
 
 ---
 
-## 2.9 专题：llama-server 子进程（调用 / 功能 / 释放）
+### 2.10 专题：llama-server 子进程（调用 / 功能 / 释放）
 
 > 本节把散落在 ⑨ 装配、`supervisor.rs`、`llama-cpp-server/src/lib.rs` 里的 llama-server 相关逻辑集中成篇，回答三个问题：**怎么被调起来的**、**它到底提供什么能力**、**进程与任务怎么被回收**。所有行为按当前工作区代码（`crates/llama-cpp-server/`）核实。
 >
 > **另见独立专题 [`topic-llama-server.md`](./topic-llama-server.md)** —— 把 llama-server 的**生成 / 编译（构建期 CMake）/ 发布打包 / 使用 / 完整代码调用链 / 释放**单独成篇讲透。本节聚焦它在启动流程中的位置，二进制怎么编译出来的见该专题 §2。
 
-### 2.9.1 llama-server 是什么、为什么用子进程
+#### 2.10.1 llama-server 是什么、为什么用子进程
 
 - **身份**：`llama-server` 是上游 llama.cpp 项目提供的独立可执行文件，Tabby **不自带推理实现**，只负责把它作为子进程拉起并当 HTTP 客户端调用。
 - **为什么是子进程**：GGUF 推理跑在独立进程里，崩溃不会拖垮 Tabby 主进程；Tabby 通过 `LlamaCppSupervisor` 监督它（自动重启、收集 stderr、健康轮询），对上层暴露成 `CompletionStream`/`ChatCompletionStream`/`Embedding` trait 对象。
-- **通信方式**：Tabby 主进程与 llama-server 之间**只走本地 HTTP**（`http://127.0.0.1:<port>`，见 `lib.rs:17-19` `api_endpoint`），没有共享内存/管道传数据；唯一额外的管道是 stderr（用来抓错误日志）。
+- **通信方式**：Tabby 主进程与 llama-server 之间**只走本地 HTTP**（`http://127.0.0.1:<port>`，见 `crates/llama-cpp-server/src/lib.rs` · `api_endpoint` `+0` `api_endpoint`），没有共享内存/管道传数据；唯一额外的管道是 stderr（用来抓错误日志）。
 
-### 2.9.2 调用过程：从配置到子进程就绪的完整步骤
+#### 2.10.2 调用过程：从配置到子进程就绪的完整步骤
 
 #### 0) 入口语句：serve.rs::main 里哪一行开始调 llama-server
 
-`main`（`crates/tabby/src/serve.rs:117-233`）里**没有直接出现 `LlamaCppSupervisor`**——它只调用两个装配函数，llama-server 是在这两个调用**内部**被拉起的。按执行顺序：
+`main`（`crates/tabby/src/serve.rs` · `main` `+0`）里**没有直接出现 `LlamaCppSupervisor`**——它只调用两个装配函数，llama-server 是在这两个调用**内部**被拉起的。按执行顺序：
 
 | # | `serve.rs` 语句 | 行号 | 是否起子进程 | 说明 |
 |---|---|---|---|---|
@@ -468,12 +468,12 @@ sequenceDiagram
 
 **判据与调用链**（从 `serve.rs` 语句一路下钻到 `LlamaCppSupervisor::new`）：
 
-- **语句 ① `embedding::create`**（`serve.rs:133`）：
-  `services/embedding.rs:8 create` → `services/model/mod.rs:9 load_embedding` → `llama_cpp_server::create_embedding`（`lib.rs:267`）→ Local 分支 `EmbeddingServer::new`（`lib.rs:277`）→ **`LlamaCppSupervisor::new`（`supervisor.rs:25`）**。
-- **语句 ② `create_completion_service_and_chat`**（`serve.rs:177`）：
-  `services/completion.rs:549 model::load_code_generation_and_chat` → `services/model/mod.rs:30 load_completion_and_chat` → 两者都 Local 时 `llama_cpp_server::create_completion_and_chat`（`lib.rs:220`）→ **`LlamaCppSupervisor::new`（`lib.rs:237`，`supervisor.rs:25`）**；per-slot 时走 `create_completion`（`lib.rs:201`）/ `create_chat_completion`（`lib.rs:181`）→ 同样落到 `LlamaCppSupervisor::new`。
+- **语句 ① `embedding::create`**（`crates/tabby/src/serve.rs` · `main` `+16`）：
+  `crates/tabby/src/services/embedding.rs` · `create` `+0` create → `crates/tabby/src/services/model/mod.rs` · `load_embedding` `+0` load_embedding → `llama_cpp_server::create_embedding`（`crates/llama-cpp-server/src/lib.rs` · `create_embedding` `+0`）→ Local 分支 `EmbeddingServer::new`（`crates/llama-cpp-server/src/lib.rs` · `create_embedding` `+10`）→ **`LlamaCppSupervisor::new`（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+0`）**。
+- **语句 ② `create_completion_service_and_chat`**（`crates/tabby/src/serve.rs` · `main` `+60`）：
+  `crates/tabby/src/services/completion.rs` · `create_completion_service_and_chat` `+11` model::load_code_generation_and_chat → `crates/tabby/src/services/model/mod.rs` · `load_completion_and_chat` `+0` load_completion_and_chat → 两者都 Local 时 `llama_cpp_server::create_completion_and_chat`（`crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+0`）→ **`LlamaCppSupervisor::new`（`crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+17`，`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+0`）**；per-slot 时走 `create_completion`（`crates/llama-cpp-server/src/lib.rs` · `create_completion` `+0`）/ `create_chat_completion`（`crates/llama-cpp-server/src/lib.rs` · `create_chat_completion` `+0`）→ 同样落到 `LlamaCppSupervisor::new`。
 
-> **一句话**：`main` 中**最早**开始调 llama-server 的是 `:133` 的 `embedding::create(...)`（条件成立时），而**补全/对话**的 llama-server 由 `:177` 的 `create_completion_service_and_chat(...)` 拉起。两处都不是直接 new Supervisor，而是各自经过一层 `services::` → `llama_cpp_server::` 的转发。`load_model`（`serve.rs:120`）只做权重下载、**不起**子进程。
+> **一句话**：`main` 中**最早**开始调 llama-server 的是 `:133` 的 `embedding::create(...)`（条件成立时），而**补全/对话**的 llama-server 由 `:177` 的 `create_completion_service_and_chat(...)` 拉起。两处都不是直接 new Supervisor，而是各自经过一层 `services::` → `llama_cpp_server::` 的转发。`load_model`（`crates/tabby/src/serve.rs` · `main` `+3`）只做权重下载、**不起**子进程。
 
 #### 代码调用流程图
 
@@ -481,35 +481,35 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    subgraph MAIN["serve.rs::main (serve.rs:117)"]
-        M1["merge_args / load_model / spinner<br/>serve.rs:118-122<br/>（load_model 只下载权重，不起进程）"]
+    subgraph MAIN["serve.rs::main (`crates/tabby/src/serve.rs` · `main` `+0`)"]
+        M1["merge_args / load_model / spinner<br/>`crates/tabby/src/serve.rs` · `main` `+1`<br/>（load_model 只下载权重，不起进程）"]
         M2{{"语句① :132-133<br/>is_embedding_service_enabled() ?"}}
-        M3["embedding::create<br/>serve.rs:133"]
+        M3["embedding::create<br/>`crates/tabby/src/serve.rs` · `main` `+16`"]
         M4{{"语句② :177<br/>create_completion_service_and_chat"}}
-        M5["create_completion_service_and_chat<br/>serve.rs:177 / completion.rs:538"]
+        M5["create_completion_service_and_chat<br/>`crates/tabby/src/serve.rs` · `main` `+60` / `crates/tabby/src/services/completion.rs` · `create_completion_service_and_chat` `+0`"]
     end
 
     %% ===== E: embedding 分支 =====
     M2 -->|"no (默认)"| ENONE["embedding = None<br/>（不起 embedding 进程）"]
     M2 -->|"yes"| M3
-    M3 --> EMB1["services/embedding.rs:8 create<br/>→ services/model/mod.rs:9 load_embedding"]
-    EMB1 --> EMB2{{"create_embedding<br/>lib.rs:267<br/>embedding 是 Local ?"}}
+    M3 --> EMB1["`crates/tabby/src/services/embedding.rs` · `create` `+0` create<br/>→ `crates/tabby/src/services/model/mod.rs` · `load_embedding` `+0` load_embedding"]
+    EMB1 --> EMB2{{"create_embedding<br/>`crates/llama-cpp-server/src/lib.rs` · `create_embedding` `+0`<br/>embedding 是 Local ?"}}
     EMB2 -->|"Http"| EHTTP["http_api_bindings::create_embedding<br/>（调外部 API，不起子进程）"]
-    EMB2 -->|"Local"| ESUP["EmbeddingServer::new<br/>lib.rs:277 → Supervisor::new(name=\"embedding\")<br/>supervisor.rs:25"]
+    EMB2 -->|"Local"| ESUP["EmbeddingServer::new<br/>`crates/llama-cpp-server/src/lib.rs` · `create_embedding` `+10` → Supervisor::new(name=\"embedding\")<br/>`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+0`"]
 
     %% ===== C: completion/chat 分支 =====
     M4 --> M5
-    M5 --> CG1["model::load_code_generation_and_chat<br/>completion.rs:549 → model/mod.rs:13"]
-    CG1 --> CG2["load_completion_and_chat<br/>model/mod.rs:30"]
-    CG2 --> CG3{{"补全与对话都是 Local ?<br/>model/mod.rs:38"}}
-    CG3 -->|"是"| CG4["create_completion_and_chat<br/>lib.rs:220<br/>→ Supervisor::new(name=\"chat\") lib.rs:237<br/>（对话进程先起，start() :247）"]
-    CG4 --> CG5{{"completion_model == chat_model ?<br/>lib.rs:251"}}
-    CG5 -->|"是（同一模型）"| SHARED["共享同一个 Supervisor<br/>CompletionServer::new_with_supervisor<br/>lib.rs:252（不再起第二个进程）"]
-    CG5 -->|"否（不同模型）"| SEC["再起一个补全进程<br/>CompletionServer::new lib.rs:254<br/>→ Supervisor::new（第 2 个）"]
-    CG3 -->|"否（含 Http 或缺槽位）"| PERSLOT["per-slot 分流<br/>model/mod.rs:46-78"]
+    M5 --> CG1["model::load_code_generation_and_chat<br/>`crates/tabby/src/services/completion.rs` · `create_completion_service_and_chat` `+11` → `crates/tabby/src/services/model/mod.rs` · `load_code_generation_and_chat` `+0`"]
+    CG1 --> CG2["load_completion_and_chat<br/>`crates/tabby/src/services/model/mod.rs` · `load_completion_and_chat` `+0`"]
+    CG2 --> CG3{{"补全与对话都是 Local ?<br/>`crates/tabby/src/services/model/mod.rs` · `load_completion_and_chat` `+8`"}}
+    CG3 -->|"是"| CG4["create_completion_and_chat<br/>`crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+0`<br/>→ Supervisor::new(name=\"chat\") `crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+17`<br/>（对话进程先起，start() :247）"]
+    CG4 --> CG5{{"completion_model == chat_model ?<br/>`crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+31`"}}
+    CG5 -->|"是（同一模型）"| SHARED["共享同一个 Supervisor<br/>CompletionServer::new_with_supervisor<br/>`crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+32`（不再起第二个进程）"]
+    CG5 -->|"否（不同模型）"| SEC["再起一个补全进程<br/>CompletionServer::new `crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+34`<br/>→ Supervisor::new（第 2 个）"]
+    CG3 -->|"否（含 Http 或缺槽位）"| PERSLOT["per-slot 分流<br/>`crates/tabby/src/services/model/mod.rs` · `load_completion_and_chat` `+16`"]
     PERSLOT -->|"Http"| PHTTP["http_api_bindings::create / create_chat<br/>（不起子进程）"]
-    PERSLOT -->|"Local 补全"| PC["create_completion lib.rs:201<br/>→ Supervisor::new(name=\"completion\")"]
-    PERSLOT -->|"Local 对话"| PCH["create_chat_completion lib.rs:181<br/>→ Supervisor::new(name=\"chat\")"]
+    PERSLOT -->|"Local 补全"| PC["create_completion `crates/llama-cpp-server/src/lib.rs` · `create_completion` `+0`<br/>→ Supervisor::new(name=\"completion\")"]
+    PERSLOT -->|"Local 对话"| PCH["create_chat_completion `crates/llama-cpp-server/src/lib.rs` · `create_chat_completion` `+0`<br/>→ Supervisor::new(name=\"chat\")"]
 
     %% ===== Supervisor 内部 =====
     ESUP --> SUP
@@ -518,11 +518,11 @@ flowchart TD
     PC --> SUP
     PCH --> SUP
 
-    subgraph SUP["LlamaCppSupervisor::new (supervisor.rs:24-171)"]
-        S1["find_binary_name<br/>supervisor.rs:224<br/>找不到→panic :36"]
-        S2["get_available_port 30888..40000<br/>supervisor.rs:247"]
+    subgraph SUP["LlamaCppSupervisor::new (`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+0`)"]
+        S1["find_binary_name<br/>`crates/llama-cpp-server/src/supervisor.rs` · `find_binary_name` `+0`<br/>找不到→panic :36"]
+        S2["get_available_port 30888..40000<br/>`crates/llama-cpp-server/src/supervisor.rs` · `get_available_port` `+0`"]
         S3["tokio::spawn 看护 loop :44<br/>拼命令行 spawn llama-server :53-99"]
-        S4["start(): GET /health 轮询到就绪<br/>supervisor.rs:177"]
+        S4["start(): GET /health 轮询到就绪<br/>`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `start` `+0`"]
         S1 --> S2 --> S3 --> S4
     end
 
@@ -533,36 +533,36 @@ flowchart TD
 **读图要点**：
 
 - **两个独立入口**：语句①（E 分支，embedding）与语句②（C 分支，补全/对话）互不依赖，各自下钻到 `Supervisor::new`；走 `Http` 的槽位在分支处就结束、**不进** Supervisor。
-- **进程数量由两个菱形决定**：`model/mod.rs:38`（是否都 Local）与 `lib.rs:251`（补全==对话是否同模型）——同一模型时补全/对话**共享一个** llama-server（SHARED）。
+- **进程数量由两个菱形决定**：`crates/tabby/src/services/model/mod.rs` · `load_completion_and_chat` `+8`（是否都 Local）与 `crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+31`（补全==对话是否同模型）——同一模型时补全/对话**共享一个** llama-server（SHARED）。
 - **Supervisor 内部是 4 步串行**（定位二进制 → 分配端口 → spawn 看护循环 → `/health` 等就绪），`start()` 返回才算这个进程可用。
-- **`load_model`（serve.rs:120）不在图的下钻链里**：它只填权重文件，是 spawn 的前置条件而非调用方。
+- **`load_model`（`crates/tabby/src/serve.rs` · `main` `+3`）不在图的下钻链里**：它只填权重文件，是 spawn 的前置条件而非调用方。
 
 **第一步：决定要起几个 llama-server**
 
-不是「一个模型一个进程」这么简单，由 `lib.rs` 的装配函数决定（关键分流在 `create_completion_and_chat`，`lib.rs:220-265`）：
+不是「一个模型一个进程」这么简单，由 `lib.rs` 的装配函数决定（关键分流在 `create_completion_and_chat`，`crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+0`）：
 
 | 场景 | 起几个进程 | 依据 |
 |---|---|---|
-| 补全 + 对话**都是 Local 且同一模型** | **1 个**（名字 `"chat"`） | `completion_model == chat_model` → 两者共享同一 `LlamaCppSupervisor`（`lib.rs:251-252`） |
-| 补全 + 对话都是 Local 但**模型不同** | **2 个** | chat 用一个（`lib.rs:237`），completion 另起一个（`lib.rs:254`） |
-| 只配补全（Local） | 1 个 | `create_completion`，`lib.rs:201-218` |
-| 只配对话（Local） | 1 个 | `create_chat_completion`，`lib.rs:181-199` |
-| embedding 启用且 Local | **额外 1 个**（名字 `"embedding"`） | `create_embedding`，`lib.rs:267-288` |
+| 补全 + 对话**都是 Local 且同一模型** | **1 个**（名字 `"chat"`） | `completion_model == chat_model` → 两者共享同一 `LlamaCppSupervisor`（`crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+31`） |
+| 补全 + 对话都是 Local 但**模型不同** | **2 个** | chat 用一个（`crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+17`），completion 另起一个（`crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+34`） |
+| 只配补全（Local） | 1 个 | `create_completion`，`crates/llama-cpp-server/src/lib.rs` · `create_completion` `+0` |
+| 只配对话（Local） | 1 个 | `create_chat_completion`，`crates/llama-cpp-server/src/lib.rs` · `create_chat_completion` `+0` |
+| embedding 启用且 Local | **额外 1 个**（名字 `"embedding"`） | `create_embedding`，`crates/llama-cpp-server/src/lib.rs` · `create_embedding` `+0` |
 | 任一槽位是 Http | 该槽位**不起子进程** | 直接走 `http_api_bindings` 调外部 API |
 
 本机实测（1.5 节）起了 3 个：embedding / 补全 / 对话各一个，端口 `30888/30889/30890`。
 
-**第二步：定位二进制**（`find_binary_name`，`supervisor.rs:224-245`）
+**第二步：定位二进制**（`find_binary_name`，`crates/llama-cpp-server/src/supervisor.rs` · `find_binary_name` `+0`）
 
 1. 取当前 `tabby` 可执行文件所在目录，`read_dir` 找文件名以 `llama-server` 开头的项（所以 `llama-server`、`llama-server-metal` 这类都算）；
 2. 目录里没有 → 回退 `which("llama-server")` 查 `PATH`；
-3. 都没有 → `panic!("Failed to locate llama-server binary...")`（`supervisor.rs:36`），启动失败退出。
+3. 都没有 → `panic!("Failed to locate llama-server binary...")`（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+11`），启动失败退出。
 
-**第三步：分配端口**（`get_available_port`，`supervisor.rs:247-251`）
+**第三步：分配端口**（`get_available_port`，`crates/llama-cpp-server/src/supervisor.rs` · `get_available_port` `+0`）
 
-在 `30888..40000` 里从低到高找第一个能 `TcpListener::bind` 成功的端口（`port_is_available`，`supervisor.rs:253-255`）。**每个 Supervisor 实例独立扫一次**，所以多进程天然错开；全部占满会 `expect("Failed to find available port")` panic。
+在 `30888..40000` 里从低到高找第一个能 `TcpListener::bind` 成功的端口（`port_is_available`，`crates/llama-cpp-server/src/supervisor.rs` · `port_is_available` `+0`）。**每个 Supervisor 实例独立扫一次**，所以多进程天然错开；全部占满会 `expect("Failed to find available port")` panic。
 
-**第四步：拼命令行并 spawn**（`supervisor.rs:44-99`，在 `tokio::spawn` 的循环里）
+**第四步：拼命令行并 spawn**（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+19`，在 `tokio::spawn` 的循环里）
 
 固定参数 + 条件参数：
 
@@ -573,17 +573,17 @@ flowchart TD
 | `--port <port>` | 第三步分配 | 总是 |
 | `-np <parallelism>` | `ModelConfig::Local.parallelism` | 总是 |
 | `--ctx-size <context_size>` | `ModelConfig::Local.context_size` | 总是 |
-| `-t <n_threads>` | 环境变量 `LLAMA_CPP_N_THREADS` | 变量存在时（`supervisor.rs:69-71`） |
-| `-ngl <num_gpu_layers>` | `num_gpu_layers` | `>0` 时（`supervisor.rs:73-75`） |
-| `--embedding --ubatch-size <n>` | embedding 标志 + `LLAMA_CPP_EMBEDDING_N_UBATCH_SIZE`（默认 4096） | 仅 embedding 进程（`supervisor.rs:77-82`） |
-| `--chat-template <t>` | `resolve_prompt_info` 读到的 `chat_template` | 仅对话模型且模板有值（`supervisor.rs:84-86`） |
-| `-fa` | `enable_fast_attention`（由 `LLAMA_CPP_FAST_ATTENTION` 决定） | 为 `true` 时（`supervisor.rs:88-90`） |
+| `-t <n_threads>` | 环境变量 `LLAMA_CPP_N_THREADS` | 变量存在时（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+44`） |
+| `-ngl <num_gpu_layers>` | `num_gpu_layers` | `>0` 时（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+48`） |
+| `--embedding --ubatch-size <n>` | embedding 标志 + `LLAMA_CPP_EMBEDDING_N_UBATCH_SIZE`（默认 4096） | 仅 embedding 进程（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+52`） |
+| `--chat-template <t>` | `resolve_prompt_info` 读到的 `chat_template` | 仅对话模型且模板有值（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+59`） |
+| `-fa` | `enable_fast_attention`（由 `LLAMA_CPP_FAST_ATTENTION` 决定） | 为 `true` 时（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+63`） |
 
-进程 IO 设置：`kill_on_drop(true)`、`stderr(Stdio::piped())`、`stdout(Stdio::null())`（`supervisor.rs:65-67`）。`spawn` 失败直接 `panic`（`supervisor.rs:94-99`）。
+进程 IO 设置：`kill_on_drop(true)`、`stderr(Stdio::piped())`、`stdout(Stdio::null())`（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+40`）。`spawn` 失败直接 `panic`（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+69`）。
 
-**第五步：等就绪**（`start()`，`supervisor.rs:177-197`）
+**第五步：等就绪**（`start()`，`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `start` `+0`）
 
-用 `reqwest` `no_proxy` 客户端 GET `http://127.0.0.1:<port>/health`，单次超时 1s；未成功就 `sleep(1s)` 重试，直到 `/health` 返回 2xx 才返回。**这一步是阻塞式 await**，所以 `create_*` 系列函数返回时，对应的 llama-server 已经能接请求了。`start()` 由每个 `*Server::new` / `create_completion_and_chat` 在 spawn 后立刻调用（`lib.rs:45/92/144/247`）。
+用 `reqwest` `no_proxy` 客户端 GET `http://127.0.0.1:<port>/health`，单次超时 1s；未成功就 `sleep(1s)` 重试，直到 `/health` 返回 2xx 才返回。**这一步是阻塞式 await**，所以 `create_*` 系列函数返回时，对应的 llama-server 已经能接请求了。`start()` 由每个 `*Server::new` / `create_completion_and_chat` 在 spawn 后立刻调用（`crates/llama-cpp-server/src/lib.rs` · `impl EmbeddingServer` · `new` `+17` /92/144/247）。
 
 ### 2.9.3 llama-server 的功能：它对外提供什么
 
@@ -591,25 +591,25 @@ llama-server 自身是一个 OpenAI 兼容的本地推理服务，Tabby 只用�
 
 | 端点 | 谁在用 | 说明 |
 |---|---|---|
-| `GET /health` | Supervisor `start()` + spawn 循环 | 健康探针；spawn 循环读 stderr 时还会**过滤掉含 `GET /health` 的行**，不污染错误日志（`supervisor.rs:113`） |
-| 补全接口 | `CompletionServer.completion`（`http_api_bindings::create`） | `/v1/completions`，封装成 `CompletionStream::generate`（`lib.rs:109-117`） |
-| 对话接口 | `ChatCompletionServer.chat_completion`（`http_api_bindings::create_chat`） | 封装成 `ChatCompletionStream::chat` / `chat_stream`（`lib.rs:164-179`） |
-| 向量接口 | `EmbeddingServer.embedding`（`http_api_bindings::create_embedding`） | 封装成 `Embedding::embed`（`lib.rs:61-66`），供代码检索/语义搜索用 |
+| `GET /health` | Supervisor `start()` + spawn 循环 | 健康探针；spawn 循环读 stderr 时还会**过滤掉含 `GET /health` 的行**，不污染错误日志（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+88`） |
+| 补全接口 | `CompletionServer.completion`（`http_api_bindings::create`） | `/v1/completions`，封装成 `CompletionStream::generate`（`crates/llama-cpp-server/src/lib.rs` · `impl CompletionStream` · `generate` `+0`） |
+| 对话接口 | `ChatCompletionServer.chat_completion`（`http_api_bindings::create_chat`） | 封装成 `ChatCompletionStream::chat` / `chat_stream`（`crates/llama-cpp-server/src/lib.rs` · `impl ChatCompletionStream` · `chat` `+0`） |
+| 向量接口 | `EmbeddingServer.embedding`（`http_api_bindings::create_embedding`） | 封装成 `Embedding::embed`（`crates/llama-cpp-server/src/lib.rs` · `impl Embedding` · `embed` `+0`），供代码检索/语义搜索用 |
 
-封装时的两个固定口径（`lib.rs:96-105` / `148-161`）：`api_endpoint` 指向子进程端口；本地限流 `request_per_minute = 6000`（`build_rate_limit_config`，`lib.rs:356-361`）；对话的 `kind` 标成 `openai/chat`、`model_name` 固定为 `"local"`。
+封装时的两个固定口径（`crates/llama-cpp-server/src/lib.rs` · `impl CompletionServer` · `new_with_supervisor` `+0` / `148-161`）：`api_endpoint` 指向子进程端口；本地限流 `request_per_minute = 6000`（`build_rate_limit_config`，`crates/llama-cpp-server/src/lib.rs` · `build_rate_limit_config` `+0`）；对话的 `kind` 标成 `openai/chat`、`model_name` 固定为 `"local"`。
 
 对 Tabby 的调用方而言，这些细节被 trait 抽象隐藏：`/v1/completions`、`/v1/chat/completions` 路由拿到的是 `Arc<dyn CompletionStream>` / `Arc<dyn ChatCompletionStream>`，底层是本地 llama-server 还是外接 Http API 对路由层透明。
 
 ### 2.9.4 监督与自愈：spawn 循环在做什么
 
-`LlamaCppSupervisor::new` 里 `tokio::spawn` 的那个 `loop`（`supervisor.rs:44-167`）是子进程的看护逻辑：
+`LlamaCppSupervisor::new` 里 `tokio::spawn` 的那个 `loop`（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+19`）是子进程的看护逻辑：
 
-1. **stderr 收集**：逐行读 stderr，维护一个容量 100 的 `VecDeque` 滚动窗口（满了 `pop_front`），**跳过 `GET /health` 行**（`supervisor.rs:112-119`）。
-2. **退出码判定**：`process.wait()` 拿退出码；非 0 视为异常（`supervisor.rs:121-123`）。
-3. **打印诊断（仅首轮）**：`retry_count == 0` 时打印 `Recent llama-cpp errors:` + 窗口里的错误行，并对每行跑 `analyze_error_message`（`supervisor.rs:200-222`）给建议——`cudaMalloc` → 显存不足建议；x86 且 CPU 不支持 AVX2 时遇 `Illegal instruction` → 换兼容二进制建议。首轮之后只静默计数，不刷屏。
+1. **stderr 收集**：逐行读 stderr，维护一个容量 100 的 `VecDeque` 滚动窗口（满了 `pop_front`），**跳过 `GET /health` 行**（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+87`）。
+2. **退出码判定**：`process.wait()` 拿退出码；非 0 视为异常（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+96`）。
+3. **打印诊断（仅首轮）**：`retry_count == 0` 时打印 `Recent llama-cpp errors:` + 窗口里的错误行，并对每行跑 `analyze_error_message`（`crates/llama-cpp-server/src/supervisor.rs` · `analyze_error_message` `+0`）给建议——`cudaMalloc` → 显存不足建议；x86 且 CPU 不支持 AVX2 时遇 `Illegal instruction` → 换兼容二进制建议。首轮之后只静默计数，不刷屏。
 4. **退出 or 重启**：
-   - 若 `retry_count >= 5` **且** `initial_time.elapsed() < 60s` → 打印致命错误 + `std::process::exit(1)`，**整个 Tabby 服务退出**（`supervisor.rs:155-161`）。
-   - 否则 `retry_count += 1`、`sleep(1s)`、回到循环顶部**重新 spawn 同一条命令**（`supervisor.rs:163-165`）。
+   - 若 `retry_count >= 5` **且** `initial_time.elapsed() < 60s` → 打印致命错误 + `std::process::exit(1)`，**整个 Tabby 服务退出**（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+130`）。
+   - 否则 `retry_count += 1`、`sleep(1s)`、回到循环顶部**重新 spawn 同一条命令**（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+138`）。
 5. **健康时**：进程正常退出码为 0 也会走到循环顶重新 spawn（比如被外部 kill 但退出码恰好 0），但正常情况下进程常驻、循环体停在 `wait_handle.await` 上不动。
 
 **判据**：这条「启动 60 秒内连续失败 5 次才整体退出，否则无限重启」是硬上限，防止端口被占/模型损坏时无限刷屏（对齐 2.7 节规则 6）。
@@ -618,7 +618,7 @@ llama-server 自身是一个 OpenAI 兼容的本地推理服务，Tabby 只用�
 
 llama-server 的释放是**两级、被动触发**的，Tabby 没有「主动停某个 llama-server」的接口：
 
-**第一级：Drop 掉 Supervisor 的 JoinHandle**（`supervisor.rs:257-261`）
+**第一级：Drop 掉 Supervisor 的 JoinHandle**（`crates/llama-cpp-server/src/supervisor.rs` · `impl Drop` · `drop` `+0`）
 
 ```rust
 impl Drop for LlamaCppSupervisor {
@@ -630,7 +630,7 @@ impl Drop for LlamaCppSupervisor {
 
 `handle.abort()` 只取消那个**看护循环任务**，不会直接杀子进程。
 
-**第二级：子进程随 `Command` 的 `kill_on_drop(true)` 被杀**（`supervisor.rs:65`）
+**第二级：子进程随 `Command` 的 `kill_on_drop(true)` 被杀**（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+40`）
 
 spawn 循环体内创建的 `tokio::process::Command` 设了 `kill_on_drop(true)`：当持有 `process`（`Child`）的看护任务被 abort / 结束、其栈上的 `Child` 被 drop 时，tokio 会向子进程发 `kill`。所以**看护任务被 abort → Child drop → 子进程被 kill**，两级串起来才真正释放 llama-server 进程。
 
@@ -638,9 +638,9 @@ spawn 循环体内创建的 `tokio::process::Command` 设了 `kill_on_drop(true)
 
 | Supervisor 形态 | 持有者 | 释放时机 |
 |---|---|---|
-| 补全/对话进程 | `CompletionServer.server` / `ChatCompletionServer.server`，均为 `Arc<LlamaCppSupervisor>`（`lib.rs:70` / `121`） | 这些 `*Server` 被 drop、且 `Arc` 强引用计数归零时 |
-| 共享进程（补全==对话） | 同一个 `Arc<LlamaCppSupervisor>` 被 chat 和 completion 两个 `*Server` 各 clone 一份（`lib.rs:249-252`） | **最后一个** `*Server` drop、计数归零时才释放——只要还有一个服务在用，进程就不退 |
-| embedding 进程 | `EmbeddingServer.server`，是**非 Arc 的值字段** `LlamaCppSupervisor`（`lib.rs:23`） | `EmbeddingServer` drop 时直接 drop Supervisor → abort |
+| 补全/对话进程 | `CompletionServer.server` / `ChatCompletionServer.server`，均为 `Arc<LlamaCppSupervisor>`（`crates/llama-cpp-server/src/lib.rs` · `struct CompletionServer` `+2` / `121`） | 这些 `*Server` 被 drop、且 `Arc` 强引用计数归零时 |
+| 共享进程（补全==对话） | 同一个 `Arc<LlamaCppSupervisor>` 被 chat 和 completion 两个 `*Server` 各 clone 一份（`crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+29`） | **最后一个** `*Server` drop、计数归零时才释放——只要还有一个服务在用，进程就不退 |
+| embedding 进程 | `EmbeddingServer.server`，是**非 Arc 的值字段** `LlamaCppSupervisor`（`crates/llama-cpp-server/src/lib.rs` · `struct EmbeddingServer` `+2`） | `EmbeddingServer` drop 时直接 drop Supervisor → abort |
 
 **整体生命周期**：这些服务对象都活在 `serve::main` 的栈/`Router` 状态里，`axum::serve` 常驻期间一直存活；**只有 Tabby 主进程收到终止信号、`main` 返回、栈展开时**，`Router` 及其 state 才 drop，进而逐级触发 Supervisor Drop → 子进程 kill。也就是说：
 
@@ -663,10 +663,10 @@ spawn 循环体内创建的 `tokio::process::Command` 设了 `kill_on_drop(true)
 | feature 门控 | `crates/llama-cpp-server/Cargo.toml` | `[features] binary / cuda / rocm / vulkan` |
 | CI 构建与打包 | `.github/workflows/release.yml` | `release-llama-server-binary` job（单独编译 llama-server）+ `package-from-upstream` job（和 `tabby` 打成发布包） |
 
-#### 生成逻辑（build.rs，`crates/llama-cpp-server/build.rs:5-80`）
+#### 生成逻辑（build.rs，`crates/llama-cpp-server/build.rs` · `main` `+0`）
 
-1. **门控**（`build.rs:6-8`）：只有开了 `binary` feature 才编译（`if !cfg!(feature="binary") ... return`）；`CI_COVERAGE` 环境变量存在时也跳过。所以 `cargo build` 默认（不带 feature）**不编译 llama-server**，只有 `--features binary`（或 `cuda`/`rocm`/`vulkan`，它们都隐含 `binary`）才会。
-2. **CMake configure**（`build.rs:10-...`）：`Config::new("./llama.cpp")` + `profile("Release")`，并定义一批 CMake 开关：
+1. **门控**（`crates/llama-cpp-server/build.rs` · `main` `+0`）：只有开了 `binary` feature 才编译（`if !cfg!(feature="binary") ... return`）；`CI_COVERAGE` 环境变量存在时也跳过。所以 `cargo build` 默认（不带 feature）**不编译 llama-server**，只有 `--features binary`（或 `cuda`/`rocm`/`vulkan`，它们都隐含 `binary`）才会。
+2. **CMake configure**（`crates/llama-cpp-server/build.rs` · `main` `+4` -...）：`Config::new("./llama.cpp")` + `profile("Release")`，并定义一批 CMake 开关：
    - `LLAMA_CURL=OFF` —— 关掉 llama.cpp 自己的模型下载（Tabby 自己管下载，见 `topic-model-download`）。
    - `GGML_NATIVE=OFF` / `GGML_NATIVE_DEFAULT=OFF` —— 不按本机 CPU 指令集编译，保证产物可跨机器分发。
    - `BUILD_SHARED_LIBS=OFF` —— 静态链接。
@@ -674,7 +674,7 @@ spawn 循环体内创建的 `tokio::process::Command` 设了 `kill_on_drop(true)
    - **`cuda` feature**：非 macOS 时 `GGML_CUDA=ON` + `CMAKE_POSITION_INDEPENDENT_CODE=ON`；macOS 上无 CUDA toolkit，打印 warning 并 `GGML_CUDA=OFF`（回落 Metal）。
    - **`rocm` feature**：`GGML_HIPBLAS=ON`，用 `ROCM_ROOT`（默认 `/opt/rocm`）下的 clang/clang++，`AMDGPU_TARGETS` 填一长串 gfx 目标。
    - **`vulkan` feature**：`GGML_VULKAN=ON`。
-3. **build + 取产物**（`build.rs:73-80`）：`config.build()` 触发 CMake 编译；`make_output_binary(&out, "llama-server")` 拼出 `<out>/bin/llama-server<EXE_SUFFIX>`；`copy_to_output(...)`（`omnicopy_to_output` crate）把二进制复制进 Cargo 的输出目录 `target/<profile>/llama-server`——**这就是它最终和 `tabby` 落在同一目录、从而能被 `find_binary_name`（2.9.2 第二步）找到的原因**。
+3. **build + 取产物**（`crates/llama-cpp-server/build.rs` · `main` `+67`）：`config.build()` 触发 CMake 编译；`make_output_binary(&out, "llama-server")` 拼出 `<out>/bin/llama-server<EXE_SUFFIX>`；`copy_to_output(...)`（`omnicopy_to_output` crate）把二进制复制进 Cargo 的输出目录 `target/<profile>/llama-server`——**这就是它最终和 `tabby` 落在同一目录、从而能被 `find_binary_name`（2.9.2 第二步）找到的原因**。
 
 #### 生成命令
 
@@ -700,19 +700,19 @@ cargo build <build_args> --release --target <target> --package llama-cpp-server
 
 #### 与运行时的衔接
 
-- `build.rs` 把 `llama-server` 复制到 `tabby` 同目录 → 运行时 `find_binary_name`（`supervisor.rs:224`）先扫当前 exe 同目录 → 命中 → spawn。**构建期的「放哪」决定了运行期能不能被找到**（2.7 节规则 4）。
+- `build.rs` 把 `llama-server` 复制到 `tabby` 同目录 → 运行时 `find_binary_name`（`crates/llama-cpp-server/src/supervisor.rs` · `find_binary_name` `+0`）先扫当前 exe 同目录 → 命中 → spawn。**构建期的「放哪」决定了运行期能不能被找到**（2.7 节规则 4）。
 - 默认 `cargo build`（无 feature）不产 `llama-server`，这种构建起的 `tabby serve` 一旦配了 Local 模型就会在 `find_binary_name` 处 `panic`——只有带 `--features binary`（或 cuda/rocm/vulkan）的构建才自带推理进程能力。
 
 ### 2.9.8 快速排障对照
 
 | 现象 | 大概率原因 | 去哪核实 |
 |---|---|---|
-| 启动即 `Failed to locate llama-server binary...` | 二进制不在 `tabby` 同目录、`PATH` 也没有 | `find_binary_name`（`supervisor.rs:224`）；检查发布产物是否带 `llama-server` |
-| `Failed to find available port` | `30888..40000` 全被占 | `get_available_port`（`supervisor.rs:247`）；`lsof -i` 查占用 |
+| 启动即 `Failed to locate llama-server binary...` | 二进制不在 `tabby` 同目录、`PATH` 也没有 | `find_binary_name`（`crates/llama-cpp-server/src/supervisor.rs` · `find_binary_name` `+0`）；检查发布产物是否带 `llama-server` |
+| `Failed to find available port` | `30888..40000` 全被占 | `get_available_port`（`crates/llama-cpp-server/src/supervisor.rs` · `get_available_port` `+0`）；`lsof -i` 查占用 |
 | 反复打印 `Recent llama-cpp errors:` 后退出 | 启动 60s 内连续失败 5 次 | 看首轮错误行 + `analyze_error_message` 的建议（显存/AVX2） |
-| `CUDA memory allocation error` 建议 | 模型太大 / 显存不足 | `analyze_error_message`（`supervisor.rs:200`）；调小模型或 `-ngl` |
+| `CUDA memory allocation error` 建议 | 模型太大 / 显存不足 | `analyze_error_message`（`crates/llama-cpp-server/src/supervisor.rs` · `analyze_error_message` `+0`）；调小模型或 `-ngl` |
 | `Illegal instruction`（无 AVX2 的 x86） | CPU 不支持 AVX2 | 换 llama.cpp 兼容二进制 |
-| 端点 200 但 `semantic_search` 不可用 | embedding 进程没起（`TABBY_EMBEDDING_ENABLED != yes`） | 2.1 节 embedding 开关；`create_embedding`（`lib.rs:267`） |
+| 端点 200 但 `semantic_search` 不可用 | embedding 进程没起（`TABBY_EMBEDDING_ENABLED != yes`） | 2.1 节 embedding 开关；`create_embedding`（`crates/llama-cpp-server/src/lib.rs` · `create_embedding` `+0`） |
 | 主进程停了但 llama-server 还在 | 主进程被 `SIGKILL`，没走 Drop | 2.9.5 行为边界；手动 kill 残留进程 |
 
 ---
@@ -723,10 +723,10 @@ cargo build <build_args> --release --target <target> --package llama-cpp-server
 
 | 结论 | 核验方式 | 结果 |
 |---|---|---|
-| 启动顺序与源码一致 | 读 `serve.rs:117-233` | ✅ 逐行比对 |
-| `llama-server` 在 `30888..40000` 选端口 | 读 `supervisor.rs:247-251` | ✅ |
-| `TABBY_EMBEDDING_ENABLED` 控制 embedding | 读 `config.rs:156-161` | ✅ |
-| 无模型时端点返回 501 | 读 `serve.rs:304-342` | ✅ |
+| 启动顺序与源码一致 | 读 `crates/tabby/src/serve.rs` · `main` `+0` | ✅ 逐行比对 |
+| `llama-server` 在 `30888..40000` 选端口 | 读 `crates/llama-cpp-server/src/supervisor.rs` · `get_available_port` `+0` | ✅ |
+| `TABBY_EMBEDDING_ENABLED` 控制 embedding | 读 `crates/tabby-common/src/config.rs` · `is_embedding_service_enabled` `+0` | ✅ |
+| 无模型时端点返回 501 | 读 `crates/tabby/src/serve.rs` · `api_router` `+53` | ✅ |
 | 本机 `serve` 实际启动 | `docs/readme.md` + 实测 curl `/v1/health` | ✅ 端口 9080 起 3 个 llama-server |
 
 ### 3.2 已知缺口和待验证事项

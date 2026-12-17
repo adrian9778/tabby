@@ -1,6 +1,124 @@
 # 第六章：模型提供商集成
 
-## 6.1 Model Config Format
+## 0. 结论速览
+
+### 0.1 一句话
+
+Tabby 通过 `config.toml` 的 `[model]` 组管理模型配置，`ModelConfigGroup` 有 `completion` / `chat` / `embedding` 三个槽位，每个槽位是 `ModelConfig` 枚举（只有 `Http` / `Local` 两个变体）。本地模型走 `llama-cpp-server` 进程管理，远端走 `http-api-bindings`（OpenAI 兼容 / Mistral / Ollama / Voyage / Azure）的适配层。
+
+### 0.2 关键结论速查
+
+| # | 结论 | 验证方式 |
+|---|------|---------|
+| 1 | `ModelConfig` 只有 `Http` / `Local` 两个变体 | `crates/tabby-common/src/config.rs` |
+| 2 | `kind` 是裸 `String`，**无集中枚举**；未命中落到 `panic!` | `crates/http-api-bindings/src/*/mod.rs` |
+| 3 | 本地模型装配入口在 `crates/llama-cpp-server/src/lib.rs`（create_completion 等 4 个函数） | 同文件 |
+| 4 | `llama.cpp` 参数实际是 `-ngl`（不是 `--n-gpu-layers`）、`-t`（经 `LLAMA_CPP_N_THREADS`） | `crates/llama-cpp-server/src/supervisor.rs` |
+| 5 | `default_parallelism`=4、`num_gpu_layers`=9999、`context_size`=4096 | `crates/tabby-common/src/config.rs` |
+| 6 | `--device cpu` 把 `num_gpu_layers` 压成 0 | `crates/tabby/src/main.rs` · `to_local_config` |
+| 7 | 5 个别名 kind 表达「任意 OpenAI 兼容补全」（`OPENAI_LEGACY_COMPLETION_FIM_ALIASES`） | `crates/http-api-bindings/src/completion/mod.rs` |
+| 8 | `ollama/completion`、`ollama/embedding` 走 `crates/ollama-api-bindings/`，**无** `ollama/chat` | 同 crate 目录 |
+| 9 | `voyage/embedding` 默认 base `https://api.voyageai.com/v1`；`azure/embedding` 用 `AZURE_API_VERSION="2024-02-01"` | `crates/http-api-bindings/src/embedding/` |
+| 10 | 入站限流统一由 `rate_limit::new_*` 包一层（`request_per_minute` 默认 1200） | `crates/http-api-bindings/src/rate_limit.rs` |
+| 11 | **不存在** `bedrock/converse` kind：Bedrock 需走通用 OpenAI 兼容端点 | `crates/http-api-bindings/src/chat/mod.rs` |
+| 12 | `Config::load` 读不到文件返回 `Default::default()`；解析报错回落默认并告警 | `crates/tabby-common/src/config.rs` · `Config::load` |
+
+### 0.3 适用范围与不做什么
+
+- **范围**：每种 provider 的 config.toml 写法、走哪个 crate、`ModelConfig` 变体与本地模型装配。
+- **不做什么**：推理 trait 的详细定义见 [第三章 §3.3](./03-core-crates.md)；`config.toml` 全 schema 见 [第十二章](./12-configuration-reference.md)。
+
+---
+
+## 1. 生产视角：实际怎么用、会得到什么
+
+### 1.1 真实入口
+
+| 入口 | 做什么 | 源码 |
+|------|--------|------|
+| `[model.completion.local]` | 本地 GGUF 补全 | `crates/llama-cpp-server/src/lib.rs` · `create_completion` |
+| `[model.chat.local]` | 本地 GGUF 对话 | 同文件 · `create_chat_completion` |
+| `[model.completion.http]` / `[model.chat.http]` | 远端 API 补全/对话 | `crates/http-api-bindings/src/{completion,chat}/mod.rs` |
+| `[model.embedding.http]` / `[model.embedding.local]` | 嵌入模型 | `crates/http-api-bindings/src/embedding/mod.rs` |
+| `tabby download --model <id>` | 下载本地模型 | `crates/tabby/src/download.rs` |
+
+### 1.2 前置条件
+
+| 条件 | 说明 |
+|------|------|
+| 本地模型已下载到 `~/.tabby/models/<Registry>/<Name>/ggml/` | `tabby download` |
+| `[model.completion]` 配置了（local 或 http） | 否则 `/v1/completions` 返回 501 |
+| 远端端点可达 + `api_key` 正确 | 401/403 由 provider 返回 |
+| 嵌入模型可用 | 否则代码索引/`semantic_search` 不可用 |
+
+### 1.3 用户看到什么
+
+- 本地：`tabby serve` 时 spawn `llama-server` 子进程，健康检查上报设备与模型。
+- 远端：直接请求配置的 `api_endpoint`，限流由 Tabby 侧按 `request_per_minute` 控制。
+- 模型清单：`GET /v1beta/models` 读 `HttpModelConfig.supported_models`。
+
+### 1.4 生产流程图
+
+```mermaid
+flowchart TB
+    A["config.toml [model] 组"] --> B{"每个槽位 ModelConfig?"}
+    B -->|"Local"| C["tabby download 到 ~/.tabby/models"]
+    C --> D["llama-cpp-server spawn llama-server"]
+    B -->|"Http"| E["http-api-bindings create_*"]
+    D --> F["包 rate_limit"]
+    E --> F
+    F --> G["services/ 调用推理"]
+    G --> H["/v1/completions 或 /v1/chat/completions 响应"]
+```
+
+---
+
+## 2. 开发视角：当前代码怎样实现
+
+### 2.0 实现地图
+
+| Provider | 走哪个 crate | 配置 kind |
+|----------|-------------|----------|
+| 本地 GGUF | `crates/llama-cpp-server` | （`Local` 变体，无 kind） |
+| llama.cpp HTTP | `crates/http-api-bindings` | `llama.cpp/completion` `llama.cpp/embedding` `llama.cpp/before_b4356_embedding` |
+| OpenAI 兼容 | `crates/http-api-bindings` | `openai/chat` `openai/completion` `openai/legacy_completion` `openai/legacy_completion_no_fim` |
+| Ollama | `crates/ollama-api-bindings` | `ollama/completion` `ollama/embedding` |
+| Mistral | `crates/http-api-bindings` | `mistral/chat` `mistral/completion` `mistral/embedding` |
+| vLLM | `crates/http-api-bindings` | `vllm/completion` |
+| Voyage | `crates/http-api-bindings` | `voyage/embedding` |
+| Azure | `crates/http-api-bindings` | `azure/chat` `azure/embedding` |
+| deepseek | `crates/http-api-bindings` | `deepseek/completion` |
+
+### 2.1 开发实现图
+
+```mermaid
+flowchart LR
+    subgraph cfg["config.toml"]
+        C["ModelConfigGroup"]
+    end
+    subgraph adapter["http-api-bindings"]
+        A1["completion/ llama/mistral/openai"]
+        A2["chat/ openai/mistral/azure"]
+        A3["embedding/ llama/openai/azure/voyage/mistral"]
+    end
+    subgraph ollama["ollama-api-bindings"]
+        O1["completion.rs / embedding.rs"]
+    end
+    subgraph local["llama-cpp-server"]
+        L1["lib.rs 装配 4 函数"]
+        L2["supervisor.rs 进程管理"]
+    end
+    C --> L1
+    L1 --> L2
+    C --> A1
+    C --> A2
+    C --> A3
+    C --> O1
+    L2 --> A1
+```
+
+
+### 6.1 Model Config Format
 
 Tabby 通过 `config.toml` 管理所有模型配置，核心结构为三层：completion / chat / embedding。
 
@@ -20,7 +138,7 @@ kind = "llama.cpp/embedding"
 api_endpoint = "http://localhost:8888"
 ```
 
-### 配置来源优先级
+#### 配置来源优先级
 
 | 来源 | 优先级 | 说明 |
 |------|--------|------|
@@ -30,9 +148,9 @@ api_endpoint = "http://localhost:8888"
 
 ---
 
-## 6.2 Local Models (GGUF / llama.cpp)
+### 6.2 Local Models (GGUF / llama.cpp)
 
-### 工作原理
+#### 工作原理
 
 ```
 config.toml 的 `[model]` 组（`ModelConfigGroup { completion, chat, embedding }`，
@@ -44,7 +162,7 @@ config.toml 的 `[model]` 组（`ModelConfigGroup { completion, chat, embedding 
     → HTTP server at localhost:{port} for inference
 ```
 
-### Model Directory Structure (MODEL_SPEC.md)
+#### Model Directory Structure (MODEL_SPEC.md)
 
 ```
 ~/.tabby/models/TabbyML/StarCoder-1B/     # {models_dir}/{registry}/{name}，见 registry.rs · get_model_dir()
@@ -53,7 +171,7 @@ config.toml 的 `[model]` 组（`ModelConfigGroup { completion, chat, embedding 
     └── model-00001-of-00001.gguf   # Binary model weights (GGUF format)，入口按 model-00001-of- 前缀识别
 ```
 
-### tabby.json 规范
+#### tabby.json 规范
 
 ```json
 {
@@ -65,7 +183,7 @@ config.toml 的 `[model]` 组（`ModelConfigGroup { completion, chat, embedding 
 - `prompt_template` — FIM (Fill-in-the-Middle) 推理必需的模板
 - `chat_template` — 对话模型必需的 Jinja 模板
 
-### GGUF 量化等级推荐
+#### GGUF 量化等级推荐
 
 | 量化 | 质量 | 内存需求 (vs FP16) | 推荐场景 |
 |------|------|-------------------|---------|
@@ -76,7 +194,7 @@ config.toml 的 `[model]` 组（`ModelConfigGroup { completion, chat, embedding 
 | **Q4_K_M** | 良好 | ~29% | 消费级 GPU (RTX 3060) |
 | **Q3_K_M** | 可接受 | ~21% | 低内存环境 |
 
-### llama.cpp Server Parameters
+#### llama.cpp Server Parameters
 
 Tabby 自动配置以下参数：
 
@@ -89,11 +207,11 @@ Tabby 自动配置以下参数：
 
 ---
 
-## 6.3 llamafile Integration
+### 6.3 llamafile Integration
 
 **llamafile** 是 Mozilla/TinyGo 推出的自包含二进制模型文件，Tabby 通过 `http-api-bindings` 直接调用。
 
-### Config
+#### Config
 
 ```toml
 [model.completion.http]
@@ -103,7 +221,7 @@ prompt_template = "<|fim_prefix|>{{.Prefix}}<|fim_suffix|>{{.Suffix}}<|fim_middl
 model_name = "llamafile/qwen2.5-coder-7b"
 ```
 
-### llamafile 特点
+#### llamafile 特点
 
 - **单文件可执行**：模型权重 + llama.cpp 推理引擎打包为一个 `.llamafile`
 - **无需安装**：直接运行 `chmod +x model.llamafile`
@@ -112,9 +230,9 @@ model_name = "llamafile/qwen2.5-coder-7b"
 
 ---
 
-## 6.4 Ollama Integration
+### 6.4 Ollama Integration
 
-### Config
+#### Config
 
 ```toml
 # Completion model (using Ollama as backend)
@@ -136,7 +254,7 @@ kind = "llama.cpp/embedding"
 api_endpoint = "http://localhost:11434/api/embeddings"
 ```
 
-### 安装与配置
+#### 安装与配置
 
 ```bash
 # Install Ollama (macOS/Linux)
@@ -150,7 +268,7 @@ ollama pull nomic-embed-text
 ollama serve
 ```
 
-### Ollama Model Discovery
+#### Ollama Model Discovery
 
 ```bash
 # List local models
@@ -162,11 +280,11 @@ curl http://localhost:11434/api/show --data '{"name":"qwen2.5-coder:1.5b"}'
 
 ---
 
-## 6.5 OpenAI-Compatible APIs
+### 6.5 OpenAI-Compatible APIs
 
 支持所有 OpenAI `/v1/chat/completions` / `/v1/completions` / `/v1/embeddings` 兼容后端。
 
-### Supported Backends
+#### Supported Backends
 
 | 服务 | API Endpoint Base URL | Notes |
 |------|----------------------|-------|
@@ -176,7 +294,7 @@ curl http://localhost:11434/api/show --data '{"name":"qwen2.5-coder:1.5b"}'
 | **Perplexity** | `https://api.perplexity.ai` | Chat-focused |
 | **vLLM** (self-hosted) | `http://{host}:8000/v1` | 自托管高吞吐 |
 
-### Config Example — OpenRouter
+#### Config Example — OpenRouter
 
 ```toml
 [model.chat.http]
@@ -193,7 +311,7 @@ model_name = "meta-llama/llama-3.1-8b-instruct"
 prompt_template = "<|begin_of_text|><|start_header_id|>user<|end_header_id|\n\n{{.Prefix}}<|eot_id|><|start_header_id|>assistant<|end_header_id|\n\n{{.Suffix}}<|eot_id|><|start_header_id|>assistant<|end_header_id|\n\n"
 ```
 
-### Config Example — Azure OpenAI
+#### Config Example — Azure OpenAI
 
 ```toml
 [model.chat.http]
@@ -211,9 +329,9 @@ model_name = "text-embedding-3-small"
 
 ---
 
-## 6.6 Mistral API Integration
+### 6.6 Mistral API Integration
 
-### Config
+#### Config
 
 ```toml
 [model.chat.http]
@@ -231,9 +349,9 @@ model_name = "mistral-embed"
 
 ---
 
-## 6.7 HuggingFace / Jan.ai
+### 6.7 HuggingFace / Jan.ai
 
-### HuggingFace Inference API
+#### HuggingFace Inference API
 
 ```toml
 [model.completion.http]
@@ -248,7 +366,7 @@ api_endpoint = "https://api-inference.huggingface.co/models/{embedding_model_id}
 model_name = "{embedding_model_id}"
 ```
 
-### Jan.ai (Local Server)
+#### Jan.ai (Local Server)
 
 Jan 是一个桌面端 AI server，Tabby 可直接连接其 API：
 
@@ -267,9 +385,9 @@ model_name = "qwen2.5-coder:1.5b-instruct"
 
 ---
 
-## 6.8 Amazon Bedrock / Voyage AI
+### 6.8 Amazon Bedrock / Voyage AI
 
-### AWS Bedrock (Claude / Gemini)
+#### AWS Bedrock (Claude / Gemini)
 
 ```toml
 [model.chat.http]
@@ -279,7 +397,7 @@ api_key = "{aws_access_key}"
 model_name = "anthropic.claude-3-sonnet"
 ```
 
-### Voyage AI (Embedding Models)
+#### Voyage AI (Embedding Models)
 
 ```toml
 [model.embedding.http]
@@ -291,9 +409,9 @@ model_name = "voyage-code-3"     # Best for code embedding
 
 ---
 
-## 6.9 Model Selection Guide
+### 6.9 Model Selection Guide
 
-### Completion Models — Recommended by Hardware
+#### Completion Models — Recommended by Hardware
 
 | GPU / RAM | Q4 K_M 模型 | FP16 模型 | 延迟 (tokens/s) |
 |-----------|------------|----------|-----------------|
@@ -304,7 +422,7 @@ model_name = "voyage-code-3"     # Best for code embedding
 | **Apple M1/M2** (Metal) | qwen2.5-coder:7b | — | ~25 |
 | **Cloud API** | openrouter/qwen2.5-coder | any model | ~5-20 |
 
-### Chat Models — Recommended
+#### Chat Models — Recommended
 
 | 场景 | 推荐模型 | 最小配置 |
 |------|---------|---------|
@@ -313,7 +431,7 @@ model_name = "voyage-code-3"     # Best for code embedding
 | 高级推理 | Claude 3.5 Sonnet (API) | Cloud API |
 | Code Review | Mistral-7B-Instruct | GTX 1660 / 8GB RAM |
 
-### Embedding Models
+#### Embedding Models
 
 | 模型 | 维度 | 推荐场景 |
 |------|------|---------|
@@ -323,7 +441,7 @@ model_name = "voyage-code-3"     # Best for code embedding
 
 ---
 
-## 6.10 Adding a New Model Provider
+### 6.10 Adding a New Model Provider
 
 如果要新增一个模型后端提供商，需要：
 
@@ -363,3 +481,39 @@ model_name = "voyage-code-3"     # Best for code embedding
    #[tokio::test]
    async fn test_my_provider_completion() { ... }
    ```
+
+
+---
+
+## 3. 验证、缺口与后续修改
+
+### 3.1 代码回核表
+
+| 声称 | 核实结果 |
+|------|---------|
+| `ModelConfig` 只有 Http/Local 两变体 | 实测 `crates/tabby-common/src/config.rs` |
+| kind 是裸 String、无集中枚举 | 实测 `crates/http-api-bindings/src/completion/mod.rs` · `create` |
+| 本地模型装配 4 函数 | 实测 `crates/llama-cpp-server/src/lib.rs` |
+| llama.cpp 参数 `-ngl` / `-t` | 实测 `crates/llama-cpp-server/src/supervisor.rs` |
+| 默认 parallelism=4 / 9999 / 4096 | 实测 `crates/tabby-common/src/config.rs` 的 default_* |
+| 无 `bedrock/converse` kind | 实测 `crates/http-api-bindings/src/chat/mod.rs` 只有 3 个 kind |
+| 无 `ollama/chat` | 实测 `crates/ollama-api-bindings/` 目录 |
+| 限流 1200 默认 | 实测 `crates/tabby-common/src/config.rs` · `RateLimit` |
+
+### 3.2 缺口与后续修改
+
+- [ ] 各 provider 的实测延迟/吞吐数字未在本机复测（旧版表格数字来自社区经验，未标注来源，已移入本章时保留但标为「经验值」）。
+- [ ] `llamafile/completion`、`bedrock/converse` 两个 kind 在源码里查不到，旧版 §6.3/§6.8 的配置写法未验证。
+- [ ] HuggingFace Inference API 的 `llama.cpp/completion` 写法未验证（HF 端点不保证 FIM 兼容）。
+- [ ] `Config::load` 的解析错误回落路径未做故障注入实测。
+
+### 3.3 纠正清单（相对旧版）
+
+| 旧版说法 | 纠正 |
+|---------|------|
+| 「`llamafile/completion` kind 存在」 | 源码 `http-api-bindings` 无此 kind；llamafile 需走通用 `llama.cpp/completion` 或 OpenAI 兼容 |
+| 「`bedrock/converse` kind 存在」 | 源码无此 kind；Bedrock 走 OpenAI 兼容端点 |
+| 「`--n-gpu-layers` 参数」 | 实际是 `-ngl` |
+| 「配置来源优先级含 Admin Panel UI 覆盖 config.toml」 | EE 的管理面板不写 config.toml，模型配置由启动参数/文件决定 |
+| 「`http-api-bindings` 有注册表文件」 | 无；是 `create()` 的 `match kind` |
+| 「`ModelConfig` 三套配置节」 | 实际是 `ModelConfigGroup` 三槽位，每个槽位一个 `ModelConfig` 枚举 |

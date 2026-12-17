@@ -1,10 +1,140 @@
 # 第十二章：配置参考手册
 
-## 12.1 config.toml Complete Schema
+## 0. 结论速览
+
+### 0.1 一句话
+
+Tabby 只有 **TOML 一种**配置文件格式（`~/.tabby/config.toml`），`Config::load()` 用 `serdeconv::from_toml_file` 反序列化，**没有 `${ENV}` 展开**。`[model]` 组有 completion/chat/embedding 三个槽位，`kind` 是裸 `String`（闭集），写错落到 `panic!`。EE 的邮件/OAuth/LDAP/安全网络/License 配置**不进 config.toml**，全部走 Admin Panel 或 GraphQL 落库。
+
+### 0.2 关键结论速查
+
+| # | 结论 | 验证方式 |
+|---|------|---------|
+| 1 | 只有 TOML 一种格式 | `crates/tabby-common/src/config.rs` · `Config::load` |
+| 2 | 无 `${ENV}` 展开 | 全仓无 `shellexpand` 依赖 |
+| 3 | `kind` 是裸 `String`，写错 `panic!` | `crates/http-api-bindings/src/*/mod.rs` · `create` |
+| 4 | 占位符只有 `{prefix}` / `{suffix}` | `crates/tabby/src/services/completion/completion_prompt.rs` · `build_prompt` |
+| 5 | `TABBY_EMBEDDING_ENABLED` 值必须精确 `"yes"` | `crates/tabby-common/src/config.rs` · `is_embedding_service_enabled` |
+| 6 | 邮件不进 TOML，走 `email_setting` 单行表 | `ee/tabby-schema/src/schema/email.rs` · `EmailSettingInput` |
+| 7 | OAuth 4 provider：github/google/gitlab/oidc | `ee/tabby-schema/src/schema/auth.rs` · `OAuthProvider` |
+| 8 | 无 `redirect_url` 配置；回调 = `external_url + /oauth/callback/{provider}` | `ee/tabby-webserver/src/service/auth.rs` · `oauth_callback_url` |
+| 9 | LDAP 端口默认 389；`encryption { None, StartTLS, LDAPS }` | `ee/tabby-db/migrations/0041_ldap-credential.up.sql` |
+| 10 | JWT access token TTL = 30 分钟（`JWT_DEFAULT_EXP = 30 * 60`） | `ee/tabby-webserver/src/jwt.rs` |
+| 11 | refresh token 7 天（SQL 字面量 `+7 days`） | `ee/tabby-db/src/refresh_tokens.rs` · `create_refresh_token` |
+| 12 | License 三档：Community 5 座 / Team 50 座 / Enterprise 无限 | `ee/tabby-webserver/src/service/license.rs` |
+| 13 | `TABBY_MCP_TOKEN` 未设则 `/mcp/*` 路由不挂载 | `crates/tabby-mcp-server/src/lib.rs` · `routes` |
+| 14 | `network_external_url` 默认 `http://localhost:8080` | `ee/tabby-db/src/server_setting.rs` |
+
+### 0.3 适用范围与不做什么
+
+- **范围**：`config.toml` 完整 schema、环境变量、模型 provider 示例、EE 的 SMTP/OAuth/LDAP/安全网络/License 配置。
+- **不做什么**：模型 provider 集成细节见 [第六章](./06-model-providers.md)；部署与 Docker 见 [第八章](./08-deployment.md)。
+
+---
+
+## 1. 生产视角：实际怎么用、会得到什么
+
+### 1.1 真实入口
+
+| 入口 | 做什么 | 源码 |
+|------|--------|------|
+| `~/.tabby/config.toml` | 服务端配置 | `crates/tabby-common/src/path.rs` · `config_file` |
+| `~/.tabby-client/agent/config.toml` | agent 配置 | 同文件 |
+| Admin Panel → Network / SMTP / OAuth / LDAP | EE 管理面板改库 | `ee/web-ui/` |
+| GraphQL `updateEmailSetting` 等 | API 方式改 EE 配置 | `ee/tabby-schema/src/schema/` |
+
+### 1.2 前置条件
+
+| 条件 | 说明 |
+|------|------|
+| `config.toml` 只写 TOML（不是 YAML/JSON） | `Config::load` 只读 TOML |
+| `[model.completion]` 已配置 | 否则 `/v1/completions` 返回 501 |
+| `kind` 属于闭集 | 否则 `panic!` |
+| 远端 provider 的 `api_endpoint` 按 provider 规则填 | `llama.cpp/completion` 要填根地址 |
+| EE 邮件/OAuth/LDAP 需在 Admin Panel 配置 | 写不进 TOML |
+
+### 1.3 用户看到什么
+
+- `kind` 写错 → 进程启动时 `panic!`，日志有 `Unsupported model kind` 之类消息。
+- `supported_models` 不含 `model_name` → `Config::load()` 报错并回退默认。
+- 未设 `TABBY_MCP_TOKEN` → `/mcp/*` 路由不挂载，只 warn 一条。
+
+### 1.4 生产流程图
+
+```mermaid
+flowchart TB
+    A["~/.tabby/config.toml"] --> B["Config::load<br/>serdeconv::from_toml_file"]
+    B --> C{"validate_model_config"}
+    C -->|"supported_models 不含 model_name"| D["回落 Default::default"]
+    C -->|"OK"| E["ModelConfigGroup 三槽位"]
+    E --> F["http-api-bindings create(kind)"]
+    E --> G["llama-cpp-server 本地装配"]
+    E --> H["ollama-api-bindings"]
+    subgraph ee["EE 配置（不进 TOML）"]
+        I["Admin Panel / GraphQL"]
+        J["email_setting / oauth_credential /<br/>ldap_credential / server_setting"]
+    end
+    F --> K["推理"]
+    I --> J
+    J --> K
+```
+
+---
+
+## 2. 开发视角：当前代码怎样实现
+
+### 2.0 实现地图
+
+| 主题 | 在哪里 |
+|------|--------|
+| `Config` 结构体与 `Config::load` | `crates/tabby-common/src/config.rs` |
+| `ModelConfig` / `HttpModelConfig` / `LocalModelConfig` | 同文件 |
+| kind 闭集表 | `crates/http-api-bindings/src/{completion,chat,embedding}/mod.rs` · `create` |
+| `prompt_template` 渲染 | `crates/tabby/src/services/completion/completion_prompt.rs` · `build_prompt` |
+| 路径派生（`TABBY_ROOT` 等） | `crates/tabby-common/src/path.rs` |
+| EE 邮件配置 | `ee/tabby-schema/src/schema/email.rs` |
+| EE OAuth | `ee/tabby-schema/src/schema/auth.rs` + `ee/tabby-webserver/src/oauth/` |
+| EE LDAP | `ee/tabby-webserver/src/service/ldap.rs` |
+| EE 安全网络 | `ee/tabby-schema/src/schema/setting.rs` |
+| EE License | `ee/tabby-schema/src/schema/license.rs` + `ee/tabby-webserver/src/service/license.rs` |
+| JWT | `ee/tabby-webserver/src/jwt.rs` |
+| refresh token | `ee/tabby-db/src/refresh_tokens.rs` |
+
+### 2.1 开发实现图
+
+```mermaid
+flowchart LR
+    subgraph cfg["crates/tabby-common/src/config.rs"]
+        C["Config::load"]
+        M["ModelConfigGroup"]
+    end
+    subgraph adapter["http-api-bindings"]
+        AC["completion/mod.rs · create"]
+        ACH["chat/mod.rs · create"]
+        AE["embedding/mod.rs · create"]
+    end
+    subgraph ee["ee/"]
+        EM["schema/email.rs"]
+        AU["schema/auth.rs"]
+        LS["schema/license.rs"]
+        JWT["webserver/src/jwt.rs"]
+    end
+    C --> M
+    M --> AC
+    M --> ACH
+    M --> AE
+    C --> EM
+    C --> AU
+    C --> LS
+    C --> JWT
+```
+
+
+### 12.1 config.toml Complete Schema
 
 **文件位置**: `~/.tabby/config.toml` (server) / `~/.tabby-client/agent/config.toml` (agent)
 
-### Full Config Example
+#### Full Config Example
 
 ```toml
 # ============================================================
@@ -147,7 +277,7 @@ chunk_size = 40                       # 可选（usize）
 
 > `additional_languages` 是**顶层键**（`Config` 的第 7 个字段），元素类型是 `crates/tabby-common/src/languages.rs · Language`，字段就上面五个（`languages` / `exts` 必填，其余 `Option`）。它**不**接受 `name` / `file_extensions` 这种写法，也**不能**注册 tree-sitter grammar —— 只有 `crates/tabby-index/src/code/languages.rs · LANGUAGE_TAGS` 里的 15 个 key 走 AST tags，其余语言（含这里新增的）走纯文本切分。内置清单来自 `crates/tabby-common/assets/languages.toml`（`[[config]]` 共 33 条）。
 
-### kind 是闭集：写错直接 panic
+#### kind 是闭集：写错直接 panic
 
 `kind` 在 `HttpModelConfig` 里是**裸 `String`**（没有枚举、没有 serde default），它的合法取值就是三张 `create()` 匹配表里写出来的那些字面量，落到 `_ => panic!(...)` 分支会当场崩，不是「未知就回退」：
 
@@ -167,11 +297,11 @@ chunk_size = 40                       # 可选（usize）
 
 ---
 
-## 12.2 Environment Variables
+### 12.2 Environment Variables
 
 > 下面这张表是把全仓 `std::env::var("…")` 调用点逐个 grep 出来列全的（不含 `option_env!` / `CARGO_*` 一类构建期变量）。**结论先说**：`TABBY_HOST` / `TABBY_PORT` / `TABBY_LOG_LEVEL` / `TABBY_CONFIG_FILE` 这四个**代码里读不到**，监听地址与端口是 `tabby serve` 的 `--host`（默认 `0.0.0.0`）/ `--port`（默认 `8080`）命令行参数（`crates/tabby/src/serve.rs · ServeArgs`），配置文件路径固定为 `path.rs · config_file()` = `$TABBY_ROOT/config.toml`，没有单独覆盖变量。
 
-### Server（Rust 侧真实读取的环境变量）
+#### Server（Rust 侧真实读取的环境变量）
 
 | 变量 | 读取点 | 默认 / 行为 |
 |------|--------|-------------|
@@ -198,7 +328,7 @@ chunk_size = 40                       # 可选（usize）
 | `AIM_PROGRESSBAR_{MESSAGE_FORMAT,PROGRESS_CHARS,TEMPLATE,DOWNLOADED_MESSAGE,UPLOADED_MESSAGE}` | `crates/aim-downloader/src/bar.rs` | 只影响下载进度条文案，5 个 |
 | `JINA_API_KEY` / `VOYAGE_API_KEY` | `crates/http-api-bindings/src/embedding/openai.rs` 的 `#[cfg(test)]` 测试里 | **仅测试**用，生产不读 |
 
-### Agent (Client) Environment Variables
+#### Agent (Client) Environment Variables
 
 `clients/tabby-agent/src/env.ts` 只读两个，而且都是**构建/测试期**标志，不是运行配置：
 
@@ -209,7 +339,7 @@ chunk_size = 40                       # 可选（usize）
 
 **没有** `TABBY_AGENT_SERVER_URL` / `TABBY_AGENT_TOKEN` / `TABBY_AGENT_CONFIG_FILE`。agent 的 endpoint / token 来自配置文件（`~/.tabby-client/agent/config.toml` 与工程级覆盖）以及 IDE 侧设置，配置合并顺序见 07 章 7.5。
 
-### Docker Environment Variables
+#### Docker Environment Variables
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
@@ -219,9 +349,9 @@ chunk_size = 40                       # 可选（usize）
 
 ---
 
-## 12.3 Model Provider Config Examples
+### 12.3 Model Provider Config Examples
 
-### Example 1: All Local Models (GPU)
+#### Example 1: All Local Models (GPU)
 
 ```toml
 [model.completion.local]
@@ -240,7 +370,7 @@ parallelism = 4
 num_gpu_layers = 9999
 ```
 
-### Example 2: Mixed (Local Completion + OpenAI Chat)
+#### Example 2: Mixed (Local Completion + OpenAI Chat)
 
 ```toml
 [model.completion.local]
@@ -260,7 +390,7 @@ model_id = "Nomic-Embed-Text"
 parallelism = 2
 ```
 
-### Example 3: All Remote (No GPU needed)
+#### Example 3: All Remote (No GPU needed)
 
 ```toml
 [model.completion.http]
@@ -289,7 +419,7 @@ model_name = "voyage-code-3"
 
 ---
 
-## 12.4 Email/SMTP Config (EE)
+### 12.4 Email/SMTP Config (EE)
 
 邮件设置**不进 config.toml**，只能通过 Admin Panel 或 GraphQL API 配置；落库到 `email_setting` 表，且全表只有一行（`EMAIL_CREDENTIAL_ROW_ID = 1`，见 `ee/tabby-db/src/email_setting.rs · EMAIL_CREDENTIAL_ROW_ID`）。
 
@@ -311,9 +441,9 @@ model_name = "voyage-code-3"
 
 ---
 
-## 12.5 OAuth / LDAP Config (EE)
+### 12.5 OAuth / LDAP Config (EE)
 
-### 四个 provider 共用一张表
+#### 四个 provider 共用一张表
 
 `OAuthProvider` 枚举只有 `Github` / `Google` / `Gitlab` / `Oidc` 四个值（`ee/tabby-schema/src/schema/auth.rs · OAuthProvider`），凭证统一存在 `oauth_credential` 表里、以 `provider` 为业务主键，可配置的列**只有** `config_url`、`config_scopes`、`client_id`、`client_secret`（外加 `created_at` / `updated_at`，见 `ee/tabby-db/src/oauth_credential.rs · OAuthCredentialDAO`）：
 
@@ -343,7 +473,7 @@ OAuthProvider::Github => external_url + "/oauth/callback/github",
 | gitlab | `https://gitlab.com/oauth/authorize` | `api` | token 端点 `gitlab.com/oauth/token` |
 | oidc | 从 `config_url` discovery 取 | `config_scopes` 或默认三件套 | 走 Authorization Code + **PKCE S256** |
 
-### LDAP
+#### LDAP
 
 单行表 `ldap_credential`（`ee/tabby-db/migrations/0041_ldap-credential.up.sql`），输入结构 `UpdateLdapCredentialInput`：
 
@@ -364,7 +494,7 @@ OAuthProvider::Github => external_url + "/oauth/callback/github",
 
 ---
 
-## 12.6 Security & Network Settings (EE)
+### 12.6 Security & Network Settings (EE)
 
 同样不进 TOML。全部落在 `server_setting` 单行表（`ee/tabby-db/src/server_setting.rs`），列由多份迁移累加而来：
 
@@ -391,7 +521,7 @@ OAuthProvider::Github => external_url + "/oauth/callback/github",
 
 ---
 
-## 12.7 License Config (EE)
+### 12.7 License Config (EE)
 
 License 既不在 TOML 也不是独立表 —— 它是 `server_setting.billing_enterprise_license` 这一列里存的那串 JWT 原文（列由 `ee/tabby-db/migrations/0015_enterprise-license.up.sql` 添加；读写走 `read_enterprise_license` / `update_enterprise_license`）。
 
@@ -413,3 +543,44 @@ mutation { resetLicense }
 - **features**：目前枚举里只有 `LicenseFeature::CustomLogo` 一项，`ensure_available_features()` 用它来门控自定义 logo。
 - **demo 模式**：环境变量 `TABBY_WEBSERVER_DEMO_MODE` **只要存在**（值无所谓）就走 `make_demo_license()`，伪造一个 Enterprise / 100 座 / 带 CustomLogo 的 license，且此时 `update()` 会 `bail!("Modifying license is disabled in demo mode")`。
 - **定时任务**：`LicenseCheckJob::cron` 由 `DailyJob` 调用，逻辑是「非 Community 且 `0 < expire_in_days < 7` 时给管理员发一条续期通知」；它不重新校验有效性。
+
+
+---
+
+## 3. 验证、缺口与后续修改
+
+### 3.1 代码回核表
+
+| 声称 | 核实结果 |
+|------|---------|
+| 只有 TOML | 实测 `crates/tabby-common/src/config.rs` · `Config::load` |
+| 无 `${ENV}` 展开 | 实测全仓无 `shellexpand` 依赖 |
+| kind 闭集 + `panic!` | 实测 `crates/http-api-bindings/src/*/mod.rs` |
+| 占位符 `{prefix}`/`{suffix}` | 实测 `crates/tabby/src/services/completion/completion_prompt.rs` · `build_prompt` |
+| `TABBY_EMBEDDING_ENABLED=="yes"` | 实测 `crates/tabby-common/src/config.rs` · `is_embedding_service_enabled` |
+| 无 `redirect_url` 字段 | 实测 `ee/tabby-db/migrations/0012_remove-redirect-uri-field-oauth.up.sql` |
+| 无 `host`/`tls_enabled` 邮件字段 | 实测 `ee/tabby-schema/src/schema/email.rs` · `EmailSettingInput` |
+| 无 `bind_dn_password`/`search_base`/`search_filter` | 实测 `ee/tabby-db/migrations/0041_ldap-credential.up.sql` |
+| 无 `cors_allow_origins`/`token_expiry_hours`/`refresh_token_expiry_days` | 实测 `crates/tabby/src/routes/mod.rs` + `ee/tabby-webserver/src/jwt.rs` |
+| 无 `updateLicense(key:)` mutation | 实测 `ee/tabby-schema/src/schema/license.rs` |
+| JWT 30 分钟 / refresh 7 天 | 实测 `ee/tabby-webserver/src/jwt.rs` · `JWT_DEFAULT_EXP` + `ee/tabby-db/src/refresh_tokens.rs` |
+
+### 3.2 缺口与后续修改
+
+- [ ] SMTP 实际投递未在本机实测（模板渲染在 `ee/tabby-email/emails/`）。
+- [ ] OAuth 回调地址用 `external_url` 拼接的实测链路未做（需真实 IdP）。
+- [ ] License 签发侧（`uploadLicense` 的签名源）未验证，见 [第四章 §4.5](./04-enterprise-edition.md)。
+
+### 3.3 纠正清单（相对旧版）
+
+| 旧版说法 | 纠正 |
+|---------|------|
+| 「config 支持 `${ENV}` 展开」 | 无展开；密钥写原文 |
+| 「Go 模板 `{{.Prefix}}`」 | 实际 `{prefix}`/`{suffix}` + `strfmt!` |
+| 「`--n-gpu-layers`」 | 实际 `-ngl` / `LLAMA_CPP_N_GPU_LAYERS` |
+| 「`TABBY_HOST`/`TABBY_PORT`/`TABBY_LOG_LEVEL`/`TABBY_CONFIG_FILE`」 | 代码读不到；是 `--host`/`--port` + 固定 `config_file()` |
+| 「`allow_registration` 开关」 | 无；`can_register_without_invitation` 用域名单 |
+| 「邮件字段 `host`/`tls_enabled`」 | 实际 `smtp_server`/`smtp_port`/`encryption` |
+| 「OAuth `redirect_url`/`app_url`」 | 实际 `external_url` 拼接 `/oauth/callback/{provider}` |
+| 「LDAP `bind_dn_password`/`search_base`/`search_filter`」 | 实际 `bind_password`/`base_dn`/`user_filter` |
+| 「License `updateLicense(key:)`」 | 实际 `uploadLicense(license:)` |

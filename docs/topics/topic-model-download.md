@@ -1,6 +1,6 @@
 # 专题：模型下载全流程（从 `serve` 的 `load_model` 到 GGUF 落盘）
 
-> **代码基准**：`adrian@2df0687500ecc5f0af580d24e4f7e722724f39e5`；工作区含未提交改动 `docs/readme.md`（属本地运维说明，与本文主题源码无关）；核实日期：2026-12-02。
+> **代码基准**：`adrian@7d7bf73`；相对 `2df0687500ecc5f0af580d24e4f7e722724f39e5` 无源码改动（`crates/tabby-download`、`crates/tabby` 零 diff），仅推进基准；核实日期：2026-12-17。
 > **范围**：覆盖 `tabby serve` 启动期自动下载、`tabby download` 子命令、URL 生成、下载/校验/重试、落盘位置、分支与失败。**不覆盖**：模型加载进 llama.cpp（`llama-cpp-server` 如何起进程）、推理请求路径、索引系统。
 > **术语约定**：GGUF = llama.cpp 使用的单文件量化模型权重格式；partition = 大模型被切成若干片（`model-00001-of-00005.gguf` …）；FIM = Fill-in-the-Middle 代码补全。
 
@@ -129,11 +129,11 @@ flowchart TD
 |---|---|
 | CLI 入口（子命令分发） | `crates/tabby/src/main.rs` · `enum Commands`（`Serve`/`Download`）`+0`；`fn main` `+0`，匹配在 `+16` |
 | 下载子命令参数 | `crates/tabby/src/download.rs` · `struct DownloadArgs` `+0`；`main` `+0` |
-| serve 启动期触发 | `crates/tabby/src/serve.rs` · `pub async fn main` `+0`（`load_model(&config)` 在 `+3`）；`async fn load_model` `+0` |
-| 服务层「按需下载」 | `crates/tabby/src/services/model/mod.rs` · `pub async fn download_model_if_needed` `+0` |
+| serve 启动期触发 | `crates/tabby/src/serve.rs` · `main` `+0`（`load_model(&config)` 在 `+3`）；`load_model` `+0` |
+| 服务层「按需下载」 | `crates/tabby/src/services/model/mod.rs` · `download_model_if_needed` `+0` |
 | 下载核心库 | `crates/tabby-download/src/lib.rs` · `download_model` `+0`、`download_model_impl` `+0`、`download_file` `+0`、`filter_download_address` `+0`、`get_download_host` `+0`、`get_huggingface_mirror_host` `+0`、`enum ModelKind` `+0`、`validate_model_kind` `+0` |
 | URL/目录/迁移 | `crates/tabby-common/src/registry.rs` · `parse_model_id` `+0`、`impl ModelRegistry`（`new`/`get_model_dir`/`get_model_store_dir`/`get_model_entry_path`/`migrate_legacy_model_path`/`save_model_info`/`get_model_info`）、`load_remote_registry` `+0`、`load_local_registry` `+0` |
-| 路径解析 | `crates/tabby-common/src/path.rs` · `tabby_root()` `+0`、`models_dir()` `+0` |
+| 路径解析 | `crates/tabby-common/src/path.rs` · `tabby_root` `+0`、`models_dir()` `+0` |
 | 配置开关 | `crates/tabby-common/src/config.rs` · `is_embedding_service_enabled` `+0`、`enum ModelConfig` `+0`、`struct LocalModelConfig` `+0` |
 | 下载/校验/续传 | `crates/aim-downloader/src/https.rs` · `HTTPSHandler::get` `+0`、`_get` `+0`；`hash.rs` · `HashChecker::check` `+0`；`io.rs` · `get_output` `+0` |
 | 单元测试 | `crates/tabby-download/src/lib.rs` `#[cfg(test)]`（`filter_download_address` 的 8 个用例）；`registry.rs` `test_model_migration`；`hash.rs` 3 用例 |
