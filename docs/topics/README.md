@@ -27,7 +27,10 @@
 
 ```
 env:  TABBY_DISABLE_USAGE_COLLECTION=1;TABBY_ROOT=/Users/vincent/data/tabby/data;TABBY_EMBEDDING_ENABLED=yes
-
-command:  run --package tabby --bin tabby -- download --model Qwen2.5-Coder-1.5B
 command: run --package tabby --bin tabby -- serve --device metal --model Qwen2.5-Coder-1.5B --chat-model Qwen2.5-Coder-1.5B-Instruct --port 9080
+```
+
+```
+env: TABBY_DISABLE_USAGE_COLLECTION=1;TABBY_EMBEDDING_ENABLED=yes;TABBY_ROOT=/Users/vincent/data/tabby/data;TABBY_MODEL_CACHE_ROOT=/tmp/tabby
+command:  run --package tabby --bin tabby -- download --model Qwen2.5-Coder-1.5B
 ```
