@@ -21,7 +21,7 @@ Tabby 的模型下载解决「**模型权重不在本地时，自动（或手动
 
 | # | 结论 | 说明 |
 |---|---|---|
-| 1 | 下载源不是写死的，而是**从注册表 `models.json` 取 URL** | 注册表从 `https://raw.githubusercontent.com/<registry>/registry-tabby/main/models.json` 拉取，本地有缓存 |
+| 1 | 下载源不是写死的，而是**从注册表 `models.json` 取 URL** | 注册表从 `https://raw.githubusercontent.com/<registry>/registry-tabby/main/models.json` 拉取，本地有缓存 （https://raw.githubusercontent.com/TabbyML/registry-tabby/main/models.json）|
 | 2 | URL 通过 **`filter_download_address`** 生成 | 在模型声明的多个候选地址里，挑「包含下载主机」的那个；可被环境变量替换为镜像 |
 | 3 | 落盘目录 = `<TABBY_ROOT>/models/<registry>/<name>/ggml/` | 除非设置了 `TABBY_MODEL_CACHE_ROOT` |
 | 4 | 文件名固定为 `model-00001-of-NNNNN.gguf` 序列 | 片数由 `partition_urls` 长度决定 |
