@@ -46,17 +46,13 @@ flowchart LR
     R --> U["运行期·使用<br/>tabby serve<br/>Supervisor 拉起子进程<br/>经 127.0.0.1:&lt;port&gt; 调用<br/>补全/对话/embedding 就绪"]
     U --> X["退出期·释放<br/>Drop→abort→kill<br/>子进程被回收<br/>孤儿进程风险（见 §3.3 源码索引）"]
 ```
+```text
 [构建期·编译]                    [发布期·打包]              [运行期·使用]                 [退出期·释放]
 cargo build                      CI 分别编译                tabby serve                   主进程退出
 --features binary          →     llama-server + tabby  →    Supervisor 拉起子进程    →    Drop→abort→kill
 build.rs 驱动 CMake               打成同一目录的发布包        经 127.0.0.1:<port> 调用      子进程被回收
   ↓                               ↓                          ↓                            ↓
 target/release/llama-server      tabby_<ver>.tar.gz         补全/对话/embedding 就绪       孤儿进程风险（见 §3.3）
-```mermaid
-flowchart LR
-    B["构建期·编译<br/>cargo build --features binary<br/>build.rs 驱动 CMake<br/>→ target/release/llama-server"] --> R["发布期·打包<br/>CI 分别编译<br/>llama-server + tabby 打成同一发布包<br/>→ tabby_&lt;ver&gt;.tar.gz"]
-    R --> U["运行期·使用<br/>tabby serve<br/>Supervisor 拉起子进程<br/>经 127.0.0.1:&lt;port&gt; 调用<br/>补全/对话/embedding 就绪"]
-    U --> X["退出期·释放<br/>Drop→abort→kill<br/>子进程被回收<br/>孤儿进程风险（见 §3.3）"]
 ```
 
 ---
@@ -77,11 +73,6 @@ flowchart LR
 
 #### 2.1.2 编译逻辑（`crates/llama-cpp-server/build.rs` · `main` `+0`）
 
-```mermaid
-flowchart LR
-    B["构建期·编译<br/>cargo build --features binary<br/>build.rs 驱动 CMake<br/>→ target/release/llama-server"] --> R["发布期·打包<br/>CI 分别编译<br/>llama-server + tabby 打成同一发布包<br/>→ tabby_&lt;ver&gt;.tar.gz"]
-    R --> U["运行期·使用<br/>tabby serve<br/>Supervisor 拉起子进程<br/>经 127.0.0.1:&lt;port&gt; 调用<br/>补全/对话/embedding 就绪"]
-    U --> X["退出期·释放<br/>Drop→abort→kill<br/>子进程被回收<br/>孤儿进程风险（见 §3.3）"]
 ```rust
 // `crates/llama-cpp-server/build.rs` · `main` `+0`  门控 + CMake configure（节选）
 fn main() {
@@ -93,11 +84,6 @@ fn main() {
     config.define("LLAMA_CURL", "OFF");          // :15  关 llama.cpp 自带下载（Tabby 自己管）
     ...
 }
-```mermaid
-flowchart LR
-    B["构建期·编译<br/>cargo build --features binary<br/>build.rs 驱动 CMake<br/>→ target/release/llama-server"] --> R["发布期·打包<br/>CI 分别编译<br/>llama-server + tabby 打成同一发布包<br/>→ tabby_&lt;ver&gt;.tar.gz"]
-    R --> U["运行期·使用<br/>tabby serve<br/>Supervisor 拉起子进程<br/>经 127.0.0.1:&lt;port&gt; 调用<br/>补全/对话/embedding 就绪"]
-    U --> X["退出期·释放<br/>Drop→abort→kill<br/>子进程被回收<br/>孤儿进程风险（见 §3.3）"]
 ```
 
 按顺序做三件事：
@@ -117,65 +103,35 @@ flowchart LR
 
 3. **build + 取产物**（`crates/llama-cpp-server/build.rs` · `main` `+67`）：
 
-```mermaid
-flowchart LR
-    B["构建期·编译<br/>cargo build --features binary<br/>build.rs 驱动 CMake<br/>→ target/release/llama-server"] --> R["发布期·打包<br/>CI 分别编译<br/>llama-server + tabby 打成同一发布包<br/>→ tabby_&lt;ver&gt;.tar.gz"]
-    R --> U["运行期·使用<br/>tabby serve<br/>Supervisor 拉起子进程<br/>经 127.0.0.1:&lt;port&gt; 调用<br/>补全/对话/embedding 就绪"]
-    U --> X["退出期·释放<br/>Drop→abort→kill<br/>子进程被回收<br/>孤儿进程风险（见 §3.3）"]
 ```rust
 let out = config.build();                                    // :74  触发 CMake 编译
 let server_binary = make_output_binary(&out, "llama-server"); // :75  <out>/bin/llama-server<EXE_SUFFIX>
 copy_to_output(&server_binary).expect(...);                   // :79  复制进 target/<profile>/
-```mermaid
-flowchart LR
-    B["构建期·编译<br/>cargo build --features binary<br/>build.rs 驱动 CMake<br/>→ target/release/llama-server"] --> R["发布期·打包<br/>CI 分别编译<br/>llama-server + tabby 打成同一发布包<br/>→ tabby_&lt;ver&gt;.tar.gz"]
-    R --> U["运行期·使用<br/>tabby serve<br/>Supervisor 拉起子进程<br/>经 127.0.0.1:&lt;port&gt; 调用<br/>补全/对话/embedding 就绪"]
-    U --> X["退出期·释放<br/>Drop→abort→kill<br/>子进程被回收<br/>孤儿进程风险（见 §3.3）"]
 ```
 
 #### 2.1.3 编译命令
 
 **本地手动**（产物落 `target/release/llama-server`）：
 
-```mermaid
-flowchart LR
-    B["构建期·编译<br/>cargo build --features binary<br/>build.rs 驱动 CMake<br/>→ target/release/llama-server"] --> R["发布期·打包<br/>CI 分别编译<br/>llama-server + tabby 打成同一发布包<br/>→ tabby_&lt;ver&gt;.tar.gz"]
-    R --> U["运行期·使用<br/>tabby serve<br/>Supervisor 拉起子进程<br/>经 127.0.0.1:&lt;port&gt; 调用<br/>补全/对话/embedding 就绪"]
-    U --> X["退出期·释放<br/>Drop→abort→kill<br/>子进程被回收<br/>孤儿进程风险（见 §3.3）"]
 ```bash
 cargo build --features binary --release --package llama-cpp-server         # CPU（macOS 含 Metal）
 cargo build --features binary,cuda --release --package llama-cpp-server    # CUDA
 cargo build --features binary,rocm --release --package llama-cpp-server    # ROCm（需 ROCM_ROOT）
 cargo build --features binary,vulkan --release --package llama-cpp-server  # Vulkan
-```mermaid
-flowchart LR
-    B["构建期·编译<br/>cargo build --features binary<br/>build.rs 驱动 CMake<br/>→ target/release/llama-server"] --> R["发布期·打包<br/>CI 分别编译<br/>llama-server + tabby 打成同一发布包<br/>→ tabby_&lt;ver&gt;.tar.gz"]
-    R --> U["运行期·使用<br/>tabby serve<br/>Supervisor 拉起子进程<br/>经 127.0.0.1:&lt;port&gt; 调用<br/>补全/对话/embedding 就绪"]
-    U --> X["退出期·释放<br/>Drop→abort→kill<br/>子进程被回收<br/>孤儿进程风险（见 §3.3）"]
 ```
 
-**CI**（`release.yml` `release-llama-server-binary` job，`release.yml:27-123`）：checkout 带 `submodules: recursive`（拉子模块源码）→ 跑 `ci/prepare_build_environment.sh` 装依赖 → 按平台矩阵编译（`release.yml:113`）：
+**CI**（`release.yml` `release-llama-server-binary` job，`.github/workflows/release.yml:27-123`）：checkout 带 `submodules: recursive`（拉子模块源码）→ 跑 `ci/prepare_build_environment.sh` 装依赖 → 按平台矩阵编译（`.github/workflows/release.yml:113`）：
 
-```mermaid
-flowchart LR
-    B["构建期·编译<br/>cargo build --features binary<br/>build.rs 驱动 CMake<br/>→ target/release/llama-server"] --> R["发布期·打包<br/>CI 分别编译<br/>llama-server + tabby 打成同一发布包<br/>→ tabby_&lt;ver&gt;.tar.gz"]
-    R --> U["运行期·使用<br/>tabby serve<br/>Supervisor 拉起子进程<br/>经 127.0.0.1:&lt;port&gt; 调用<br/>补全/对话/embedding 就绪"]
-    U --> X["退出期·释放<br/>Drop→abort→kill<br/>子进程被回收<br/>孤儿进程风险（见 §3.3）"]
 ```bash
 cargo build <build_args> --release --target <target> --package llama-cpp-server
 # build_args 例：--features binary（CPU）/ --features binary,cuda（CUDA）
-```mermaid
-flowchart LR
-    B["构建期·编译<br/>cargo build --features binary<br/>build.rs 驱动 CMake<br/>→ target/release/llama-server"] --> R["发布期·打包<br/>CI 分别编译<br/>llama-server + tabby 打成同一发布包<br/>→ tabby_&lt;ver&gt;.tar.gz"]
-    R --> U["运行期·使用<br/>tabby serve<br/>Supervisor 拉起子进程<br/>经 127.0.0.1:&lt;port&gt; 调用<br/>补全/对话/embedding 就绪"]
-    U --> X["退出期·释放<br/>Drop→abort→kill<br/>子进程被回收<br/>孤儿进程风险（见 §3.3）"]
 ```
 
-然后改名上传 artifact（`release.yml:115-123`）：`mv target/<target>/release/llama-server llama-server_<binary>`。
+然后改名上传 artifact（`.github/workflows/release.yml:115-123`）：`mv target/<target>/release/llama-server llama-server_<binary>`。
 
 #### 2.1.4 发布打包（与 `tabby` 合并）
 
-llama-server 和 `tabby` 是**两个独立 job** 分别编译的（`release-llama-server-binary` vs `release-binary`），最后在 `package-from-upstream` job（`release.yml:215+`）里按版本号配对、`cp` 进同一目录打成发布包（`release.yml:283-314`）：
+llama-server 和 `tabby` 是**两个独立 job** 分别编译的（`release-llama-server-binary` vs `release-binary`），最后在 `package-from-upstream` job（`.github/workflows/release.yml:215+`）里按版本号配对、`cp` 进同一目录打成发布包（`.github/workflows/release.yml:283-314`）：
 
 - `cp $llama_server $release_dir/llama-server` + `cp $tabby $release_dir/tabby`；
 - Windows 打 `.zip`，macOS/Linux 打 `.tar.gz`。
@@ -215,11 +171,6 @@ llama-server 和 `tabby` 是**两个独立 job** 分别编译的（`release-llam
 #### 调用流程图
 
 ```mermaid
-flowchart LR
-    B["构建期·编译<br/>cargo build --features binary<br/>build.rs 驱动 CMake<br/>→ target/release/llama-server"] --> R["发布期·打包<br/>CI 分别编译<br/>llama-server + tabby 打成同一发布包<br/>→ tabby_&lt;ver&gt;.tar.gz"]
-    R --> U["运行期·使用<br/>tabby serve<br/>Supervisor 拉起子进程<br/>经 127.0.0.1:&lt;port&gt; 调用<br/>补全/对话/embedding 就绪"]
-    U --> X["退出期·释放<br/>Drop→abort→kill<br/>子进程被回收<br/>孤儿进程风险（见 §3.3）"]
-```mermaid
 flowchart TD
     subgraph MAIN["serve.rs::main (`crates/tabby/src/serve.rs` · `main` `+0`)"]
         M2{{"语句① :132-133<br/>embedding 开启 ?"}}
@@ -251,11 +202,6 @@ flowchart TD
     end
     S3 -.-> PROC["[子进程] llama-server<br/>-m <gguf> --cont-batching --port <p><br/>-np <p> --ctx-size <n>"]
     S4 -.->|"HTTP /health,补全,对话,向量"| PROC
-```mermaid
-flowchart LR
-    B["构建期·编译<br/>cargo build --features binary<br/>build.rs 驱动 CMake<br/>→ target/release/llama-server"] --> R["发布期·打包<br/>CI 分别编译<br/>llama-server + tabby 打成同一发布包<br/>→ tabby_&lt;ver&gt;.tar.gz"]
-    R --> U["运行期·使用<br/>tabby serve<br/>Supervisor 拉起子进程<br/>经 127.0.0.1:&lt;port&gt; 调用<br/>补全/对话/embedding 就绪"]
-    U --> X["退出期·释放<br/>Drop→abort→kill<br/>子进程被回收<br/>孤儿进程风险（见 §3.3）"]
 ```
 
 #### 2.2.3 Supervisor 四步：定位 → 端口 → spawn → 就绪
@@ -274,20 +220,10 @@ flowchart LR
 
 #### 2.2.5 释放（被动两级）
 
-```mermaid
-flowchart LR
-    B["构建期·编译<br/>cargo build --features binary<br/>build.rs 驱动 CMake<br/>→ target/release/llama-server"] --> R["发布期·打包<br/>CI 分别编译<br/>llama-server + tabby 打成同一发布包<br/>→ tabby_&lt;ver&gt;.tar.gz"]
-    R --> U["运行期·使用<br/>tabby serve<br/>Supervisor 拉起子进程<br/>经 127.0.0.1:&lt;port&gt; 调用<br/>补全/对话/embedding 就绪"]
-    U --> X["退出期·释放<br/>Drop→abort→kill<br/>子进程被回收<br/>孤儿进程风险（见 §3.3）"]
 ```rust
 impl Drop for LlamaCppSupervisor {          // `crates/llama-cpp-server/src/supervisor.rs` · `impl Drop` · `drop` `+0`
     fn drop(&mut self) { self.handle.abort(); }   // 只取消看护 loop
 }
-```mermaid
-flowchart LR
-    B["构建期·编译<br/>cargo build --features binary<br/>build.rs 驱动 CMake<br/>→ target/release/llama-server"] --> R["发布期·打包<br/>CI 分别编译<br/>llama-server + tabby 打成同一发布包<br/>→ tabby_&lt;ver&gt;.tar.gz"]
-    R --> U["运行期·使用<br/>tabby serve<br/>Supervisor 拉起子进程<br/>经 127.0.0.1:&lt;port&gt; 调用<br/>补全/对话/embedding 就绪"]
-    U --> X["退出期·释放<br/>Drop→abort→kill<br/>子进程被回收<br/>孤儿进程风险（见 §3.3）"]
 ```
 
 - **第二级靠 `kill_on_drop(true)`**（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+40`）：看护任务被 abort → 栈上 `Child` drop → tokio 向子进程发 kill。两级串起来才真正回收 llama-server 进程。

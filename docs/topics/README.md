@@ -4,13 +4,15 @@
 
 | 专题 | 一句话定位 | 代码基准 | 状态 |
 |---|---|---|---|
-| [日志相关](topic-logging.md) | 四条并行日志通道：结构化日志(tracing)、事件日志(/v1/events)、Prometheus 指标、匿名遥测，外加子进程 stderr/下载进度条 | `adrian@7d7bf73` | 完成 |
+| [日志相关](topic-logging.md) | 四条并行日志通道：结构化日志(tracing)、事件日志(EventLogger：HTTP 上报 + 服务端直接记录)、Prometheus 指标、匿名遥测，外加子进程 stderr/下载进度条 | `adrian@338a6fb` | 完成 |
 | [MCP 代码搜索服务](topic-mcp-server.md) | 把每个 `[[repositories]]` 暴露成 `/mcp/{slug}` 端点：token 门禁、四个工具（找文件/正则/读 HEAD/语义搜）、响应预算、`source_id` 与索引对齐 | `adrian@7d7bf73` | 完成 |
 | [serve 启动流程](topic-serve-startup.md) | `tabby serve` 从命令行解析到监听端口的启动链路与各子服务装配 | `adrian@7d7bf73` | 完成 |
 | [一次对话的完整生命周期](topic-chat-lifecycle.md) | 用户发一条对话消息后，从接收请求到流式输出的服务、检索、鉴权、持久化全链路（OSS 直通 vs EE Answer Engine 双视角） | `adrian@7d7bf73` | 完成 |
 | [模型下载](topic-model-download.md) | 模型文件的下载、校验与缓存落盘机制 | `adrian@7d7bf73` | 完成 |
 | [数据库与存储相关操作](topic-database-storage.md) | 全部数据持久化面：EE SQLite（连接/迁移/备份/27 DAO/事务/缓存）、事件双写(文件 JSONL + 库)、tantivy 索引、进程内缓存、落盘文件；**含「本项目无 Redis」的查证结论** | `adrian@7d7bf73` | 完成 |
 | [llama-server](topic-llama-server.md) | `llama-server` 二进制的生成/编译（build.rs 驱动 CMake 编译 vendored llama.cpp 子模块）/发布打包，到运行期拉起子进程、本地 HTTP 调用、看护自愈与释放的完整链路 | `adrian@7d7bf73` | 完成 |
+| [命令行参数与子命令](topic-cli-args-subcommands.md) | 2 个用户 CLI 二进制（`tabby` 的 `serve`/`download`、`tabby-index-cli` 的 `inspect`/`bench`/`head`，另含 `tabby-schema` example）的**全部**参数：取值类型/默认值/依赖关系/隐藏参数/feature 门禁、参数如何变成配置（`merge_args` 覆盖规则、`--device` 只决定 `num_gpu_layers`）、以及参数错误(2)/配置校验失败(1)/panic(101) 三分退出码实测矩阵 | `adrian@338a6fb92` | 完成 |
+| [API 服务](topic-api-server.md) | 同一端口上的四类接口全貌：OSS REST（`/v1/*`、`/v1beta/*`）、Prometheus 指标、MCP 代码搜索、EE GraphQL/管理面；进门四层中间件顺序、鉴权与 120 次/分限流判据、每个端点的请求体与状态码、SSE 流式与「Stream ended」特判、OpenAPI/Swagger 挂载与三处文档不一致 | `adrian@338a6fb92` | 完成 |
 
 ## 速览：数据库与存储专题
 

@@ -155,7 +155,7 @@ x-tabby-user: 42
 | DB 文件 | prod `tabby_ee_root()/db.sqlite`；非 prod `dev-db.sqlite` | `ee/tabby-webserver/src/path.rs` · `db_file` `+0` |
 | 日志模式 | WAL（`SqliteJournalMode::Wal`） | `ee/tabby-db/src/lib.rs` · `impl DbConn` · `new` `+8` |
 | 连接池 | max 64 / min 2 / acquire 6s / idle 300s / max_lifetime 3600s | `ee/tabby-db/src/lib.rs` · `impl DbConn` · `new` `+11` |
-| 迁移来源 | 编译期嵌入 `ee/tabby-db/migrations/`（49 up + 49 down，命名 `NNNN_描述.(up|down).sql`） | `sqlx::migrate!` `ee/tabby-db/src/lib.rs` · `impl DbConn` · `init_db` `+1` |
+| 迁移来源 | 编译期嵌入 `ee/tabby-db/migrations/`（49 up + 49 down，命名 `NNNN_描述.(up\|down).sql`） | `sqlx::migrate!` `ee/tabby-db/src/lib.rs` · `impl DbConn` · `init_db` `+1` |
 | 时间戳约定 | 统一用字符串 `%F %X`（**项目 fork 了 sqlx，禁用 `chrono::DateTime<Utc>` 直接 bind**，因其格式与 SQLite `DATETIME("now")` 不兼容） | `ee/tabby-db/src/lib.rs` · `impl DbConn` · `_datetime_utc_shouldnt_be_bindable` `+0`、`AsSqliteDateTimeString` `ee/tabby-db/src/lib.rs` · `trait AsSqliteDateTimeString` `+0` |
 | 测试库 | `new_in_memory()`（内存、单连接、跑迁移）/ `new_blank()`（内存、不迁移），均 `#[cfg(test/testutils)]` | `ee/tabby-db/src/lib.rs` · `impl DbConn` · `new_in_memory` `+0` /135 |
 
@@ -185,7 +185,7 @@ x-tabby-user: 42
 所有 DAO 都**不是独立 struct**，而是 `impl DbConn` 的扩展块（跨文件靠 `super::DbConn` 复用同一个连接池）。代表性范式：
 
 **(a) 分页宏 `query_paged_as!`**（`ee/tabby-db-macros/src/lib.rs` · `query_paged_as` `+0`，全仓库唯一 proc_macro）
-- 输入：`(目标Type, 表名, [列…], limit, skip_id, backwards[, condition])`；列支持 `!` 非空标注与 `as "别名!:"` 重命名（`ee/tabby-db-macros/src/lib.rs` · `impl Parse` · `parse` `+0`）。
+- 输入：`(目标Type, 表名, [列…], limit, skip_id, backwards[, condition])`；列支持 `!` 非空标注与 `as "别名!:"` 重命名（`ee/tabby-db-macros/src/lib.rs` · `impl Parse for PaginationQueryInput` · `parse` `+0`）。
 - 展开为 `sqlx::query_as(make_pagination_query_with_condition(…))`（`:115-118`）；SQL 由 `make_pagination_query_with_condition`（`ee/tabby-db/src/lib.rs` · `make_pagination_query_with_condition` `+0`）生成：内层 `SELECT * FROM 表 [WHERE condition]`，外层按 `id` 游标分页——正向 `id > skip_id ORDER BY id ASC`，反向 `id < skip_id ORDER BY id DESC`，再 `LIMIT`。
 
 **(b) CRUD 代表**：
@@ -222,7 +222,7 @@ flowchart LR
     end
     subgraph LOGGER["事件双写 ComposedLogger<br/>`crates/tabby-common/src/api/event.rs` · `impl EventLogger` · `write` `+0`"]
         L1["EventService.write<br/>`crates/tabby/src/services/event.rs` · `impl EventLogger` · `write` `+0`"]
-        L2["DbEventLogger.write<br/>`ee/tabby-webserver/src/service/event_logger.rs` · `impl EventLogger` · `write` `+0`"]
+        L2["DbEventLogger.write<br/>`ee/tabby-webserver/src/service/event_logger.rs` · `impl EventLogger for DbEventLogger` · `write` `+0`"]
     end
     subgraph FILES["文件落盘"]
         J["events/YYYY-MM-DD.json<br/>5s批量 flush"]
@@ -247,11 +247,11 @@ flowchart LR
 
 | 开关/路径 | 默认值 | 生效位置 | 改了会怎样 |
 |---|---|---|---|
-| `TABBY_ROOT` | `~/.tabby` | `crates/tabby-common/src/path.rs` · `Const:ref` `+3` | 决定所有落盘根目录（库/事件/索引/模型/仓库） |
-| `TABBY_MODEL_CACHE_ROOT` | 未设则 `TABBY_ROOT/models` | `crates/tabby-common/src/path.rs` · `Const:ref` `+0` /44 | 仅迁移模型缓存位置 |
+| `TABBY_ROOT` | `~/.tabby` | `crates/tabby-common/src/path.rs` · `TABBY_ROOT` `+3` | 决定所有落盘根目录（库/事件/索引/模型/仓库） |
+| `TABBY_MODEL_CACHE_ROOT` | 未设则 `TABBY_ROOT/models` | `crates/tabby-common/src/path.rs` · `TABBY_MODEL_CACHE_ROOT` `+1`；同文件 · `models_dir` `+0` | 仅迁移模型缓存位置 |
 | 是否 EE 构建（`--features ee`） | OSS 默认关 | `crates/tabby/src/serve.rs` · `main` `+20` #[cfg(feature="ee")] | 决定有无 SQLite、有无双写事件 |
 | `--no-webserver` | 关 | `crates/tabby/src/serve.rs` · `main` `+21` | 跳过 `Webserver::new` → 完全不建库 |
-| 事件刷盘间隔 | 5s | `crates/tabby-common/src/api/event.rs` · `struct Choice` `+1` from_secs(5) | 调小更实时、IO 更频繁 |
+| 事件刷盘间隔 | 5s | `crates/tabby/src/services/event.rs` · `WRITER` `+5`（`Duration::from_secs(5)`）；同文件 · `EventWriter` · `flush` `+0` | 调小更实时、IO 更频繁 |
 | 连接池 acquire_timeout | 6s | `ee/tabby-db/src/lib.rs` · `impl DbConn` · `new` `+14` | 高并发下改大可减少超时但增加等待 |
 
 ### 2.9 隐式知识显式化（一改就踩坑的点）

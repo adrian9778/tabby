@@ -530,7 +530,7 @@ let request = CreateChatCompletionRequestArgs::default()
 
 无附件时直接返回用户原文。有附件时构造如下结构：
 
-```
+````
 You are given a user question, and please write clean, concise and accurate 
 answer to the question. You will be given a set of related contexts to the 
 question, each starting with a reference number like [[citation:x]], where x 
@@ -559,7 +559,7 @@ import tabby
 
 User question:
 {用户原始问题}
-```
+````
 
 附件顺序：
 1. **assistant_attachment.doc** —— 文档检索结果（```content```）
@@ -731,4 +731,3 @@ logger.log(Some(user.id.to_string()), Event::ChatCompletion {});
 ---
 
 **本文档基于当前工作区代码（`adrian@7d7bf73`）生成，所有引用为「文件 · 符号 `+N`」记法。**
-

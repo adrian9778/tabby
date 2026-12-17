@@ -120,7 +120,7 @@ curl -H "Authorization: Bearer $TABBY_MCP_TOKEN" http://localhost:8080/mcp/all/s
 | 现象 | 根因 | 处理命令 |
 |------|------|---------|
 | OAuth 回调不匹配 | 回调路径是 `/oauth/callback/<provider>`（provider 是路径段，**不是** `{provider}/callback`） | 在 OAuth 提供方后台设 redirect URL 为 `https://<你的域名>/oauth/callback/github`（github/google/gitlab/oidc 四选一），见 `ee/tabby-webserver/src/routes/oauth.rs` |
-| OIDC discovery 失败 | issuer URL 不可达 / 配置错误 | `curl https://auth.example.com/.well-known/openid-configuration | jq .issuer` |
+| OIDC discovery 失败 | issuer URL 不可达 / 配置错误 | `curl https://auth.example.com/.well-known/openid-configuration \| jq .issuer` |
 | LDAP bind 失败 | 连接或凭据错 | `ldapsearch -H ldap://ldap.yourcompany.com:389 -D "cn=admin,dc=yourcompany,dc=com" -w "<密码>" -b "ou=users,dc=yourcompany,dc=com" "(uid=testuser)"`；`telnet ldap.yourcompany.com 389` |
 
 **1.3.6 数据库**

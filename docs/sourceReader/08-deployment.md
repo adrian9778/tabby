@@ -81,7 +81,7 @@ cargo build --release --features cuda,prod   # 或 rocm / 默认(ee)
 | 操作 | 命令/配置 |
 |------|----------|
 | 指定模型 | `serve --model <id> --chat-model <id>` |
-| 指定设备 | `serve --device cuda|rocm|cpu|vulkan`（`metal` 是死值） |
+| 指定设备 | `serve --device cuda\|rocm\|cpu\|vulkan`（`metal` 是死值） |
 | 改监听 | `serve --host <0.0.0.0> --port <8080>` |
 | 模型缓存重定向 | `TABBY_MODEL_CACHE_ROOT=/data/models`（`crates/tabby-common/src/path.rs` · `models_dir` `+0`） |
 | 关闭匿名用量上报 | `TABBY_DISABLE_USAGE_COLLECTION=1`（`crates/tabby-common/src/usage.rs`，仅存在性判断） |

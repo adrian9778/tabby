@@ -1,5 +1,7 @@
 # 第五章：API 参考（REST + GraphQL + MCP）
 
+> **纵深阅读**：本章是接口面的全景索引；单个端点的完整请求/响应、状态码来源、中间件顺序、SSE 细节与 EE 三门禁，见专题 [API 服务](../topics/topic-api-server.md)（基准 `adrian@338a6fb92`，更新于本章的 `adrian@7d7bf73`）。
+
 ## 0. 结论速览
 
 ### 0.1 一句话
@@ -41,7 +43,7 @@ Tabby 对外暴露三套 API：**REST**（`/v1/`、`/v1beta/`、`/metrics`，开
 | `/v1/completions` | POST | 代码补全 | `crates/tabby/src/routes/completions.rs` |
 | `/v1/chat/completions` | POST | Chat（OpenAI 兼容 SSE） | `crates/tabby/src/routes/chat.rs` |
 | `/v1/events` | POST | 补全用量事件上报 | `crates/tabby/src/routes/events.rs` |
-| `/v1/health`、`/v1beta/health` | GET/POST | 健康检查 | `crates/tabby/src/routes/health.rs` |
+| `/v1/health` | GET 与 POST | 健康检查（**没有** `/v1beta/health`；限流器豁免字符串里写了它，但该路由从未注册） | `crates/tabby/src/routes/health.rs` |
 | `/v1beta/models` | GET | 支持的模型列表 | `crates/tabby/src/routes/models.rs` |
 | `/v1beta/server_setting` | GET | 服务端开关 | `crates/tabby/src/routes/server_setting.rs` |
 | `/metrics` | GET | Prometheus 指标 | `crates/tabby/src/routes/metrics.rs` |
@@ -180,7 +182,7 @@ https://your-domain.com       # 生产建议反代 + TLS
 | 桶容量 | 240（`max_tokens = limit * 2`） |
 | 初始可用 | 120 |
 | 每用户独立 limiter | 是，缓存在 `TimedCache`，lifespan 60s |
-| 豁免路径 | 路径以 `/v1/health` 或 `/v1beta/health` 结尾 |
+| 豁免路径 | 路径以 `/v1/health` **或** `/v1beta/health` 结尾（判据见 `ee/tabby-webserver/src/rate_limit.rs` · `impl UserRateLimiter` · `is_allowed` `+0`）。注意 `/v1beta/health` **没有对应路由**，这半个条件是死代码 |
 
 > 别把这个 120 和第十二章 `[http] rate_limit = 1200` 混为一谈：后者是**出站**限流（Tabby 作为客户端调用外部 HTTP provider），前者是**入站**按用户限流，只在 EE 生效。
 

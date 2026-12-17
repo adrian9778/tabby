@@ -42,7 +42,7 @@
 | `config.toml` | 输入 | 位于 `$TABBY_ROOT/config.toml`；不存在则用默认配置 |
 | IDE/编辑器扩展、MCP 客户端、curl | 调用方 | 服务起来后打 `/v1/...` 与 `/mcp/*` |
 
-**真实入口**（唯一）：命令行 `tabby serve [OPTIONS]`。子命令解析在 `crates/tabby/src/main.rs` · `enum Commands` `+0`，`ServeArgs` 在 `crates/tabby/src/serve.rs` · `struct ApiDoc` `+2`。
+**真实入口**（唯一）：命令行 `tabby serve [OPTIONS]`。子命令解析在 `crates/tabby/src/main.rs` · `enum Commands` `+0`，`ServeArgs` 在 `crates/tabby/src/serve.rs` · `struct ServeArgs` `+0`。
 
 **前置条件**：
 
@@ -231,7 +231,7 @@ curl -s http://127.0.0.1:9080/metrics       # → Prometheus 指标
 | `TABBY_ROOT` | 数据根目录（默认 `~/.tabby`） | `ee/tabby-webserver/src/path.rs` · `tabby_ee_root` `+0` |
 | `TABBY_MODEL_CACHE_ROOT` | 模型缓存根（默认 `TABBY_ROOT/models`） | `ee/tabby-webserver/src/path.rs` · `db_file` `+3` |
 | `TABBY_EMBEDDING_ENABLED` | `yes` 才启用 embedding 服务 | `crates/tabby-common/src/config.rs` · `is_embedding_service_enabled` `+0` |
-| `TABBY_DISABLE_USAGE_COLLECTION` | 非空即关闭匿名用量上报 | `crates/tabby-common/src/usage.rs` · `Const:ref` `+0` |
+| `TABBY_DISABLE_USAGE_COLLECTION` | 非空即关闭匿名用量上报 | `crates/tabby-common/src/usage.rs` · `TRACKER` `+1` |
 | `RUST_LOG` | 追加到默认日志级别（`{dirs},{env}`） | `crates/tabby/src/otel.rs` · `init_tracing_subscriber` `+24` |
 | `LLAMA_CPP_N_THREADS` | 传给 llama-server `-t` | `crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+44` |
 | `LLAMA_CPP_N_GPU_LAYERS` | 覆盖 GPU 层数（否则 9999/0） | `crates/tabby/src/main.rs` · `to_local_config` `+1` |
@@ -687,16 +687,16 @@ cargo build --features binary --release --package llama-cpp-server
 cargo build --features binary,cuda --release --package llama-cpp-server
 ```
 
-**CI 里**（`release.yml` `release-llama-server-binary` job）按矩阵逐平台编译，命令形如（`release.yml:113`）：
+**CI 里**（`release.yml` `release-llama-server-binary` job）按矩阵逐平台编译，命令形如（`.github/workflows/release.yml:113`）：
 
 ```bash
 cargo build <build_args> --release --target <target> --package llama-cpp-server
 # build_args 例：--features binary（CPU）/ --features binary,cuda（CUDA）
 ```
 
-然后改名并上传 artifact（`release.yml:115-123`）：`mv target/<target>/release/llama-server llama-server_<binary>`。
+然后改名并上传 artifact（`.github/workflows/release.yml:115-123`）：`mv target/<target>/release/llama-server llama-server_<binary>`。
 
-> 注意：llama-server 和 `tabby` 是**两个独立 job** 分别编译的（`release-llama-server-binary` vs `release-binary`），最后在 `package-from-upstream` job 里按版本号配对、`cp` 进同一个目录打成 `tabby_<ver>.tar.gz` / `.zip`（`release.yml:283-314`）。所以发布包里 `llama-server` 与 `tabby` **同目录**，正对应运行时的二进制定位规则。
+> 注意：llama-server 和 `tabby` 是**两个独立 job** 分别编译的（`release-llama-server-binary` vs `release-binary`），最后在 `package-from-upstream` job 里按版本号配对、`cp` 进同一个目录打成 `tabby_<ver>.tar.gz` / `.zip`（`.github/workflows/release.yml:283-314`）。所以发布包里 `llama-server` 与 `tabby` **同目录**，正对应运行时的二进制定位规则。
 
 #### 与运行时的衔接
 

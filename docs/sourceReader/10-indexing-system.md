@@ -27,7 +27,7 @@
 | 9 | CLI 无 `index list/rebuild/delete/gc/health` | 旧文档写的这些子命令不存在 |
 | 10 | 结构化文档共 6 类 kind | web / issue / pull / commit / page / ingested（`crates/tabby-index/src/structured_doc/types.rs` · `struct StructuredDoc` `+0` 的 `KIND_*` 常量） |
 | 11 | `structured_doc` 模块分 `public.rs`（对外 sync/presync）与 `types.rs`（类型与字段） | 写入走 `crates/tabby-index/src/structured_doc/public.rs` · `impl StructuredDocIndexer` · `sync` `+0` |
-| 12 | reader 未就绪时返回 `CodeSearchError::NotReady` | `crates/tabby/src/services/code.rs` · `impl CodeSearch` · `search_in_language` `+0` |
+| 12 | reader 未就绪时返回 `CodeSearchError::NotReady` | `crates/tabby/src/services/code.rs` · `impl CodeSearch for CodeSearchService` · `search_in_language` `+0` |
 
 **适用范围**：单机自托管 Tabby 的索引与检索。**不做什么**：不覆盖仓库如何被管理员配置（见第九章）、不覆盖 MCP 检索细节（见 topics/topic-mcp-server.md）。
 
@@ -65,7 +65,7 @@ cargo run -p tabby-index-cli -- bench -q queries.txt -r 3
 
 - `inspect`：打印索引的 schema、字段、corpus 分布与文档计数。
 - `head -n 3 -c code`：列出 code corpus 前 3 个 doc 的 doc 级属性与 chunk 概要。
-- 检索未就绪时：调用方拿到 `CodeSearchError::NotReady`（reader 未装载，见 `crates/tabby/src/services/code.rs` · `impl CodeSearch` · `search_in_language` `+0`）。
+- 检索未就绪时：调用方拿到 `CodeSearchError::NotReady`（reader 未装载，见 `crates/tabby/src/services/code.rs` · `impl CodeSearch for CodeSearchService` · `search_in_language` `+0`）。
 - 配置了但索引里没有该 `source_id` 时：**静默返回空列表**（按 source_id 精确过滤，匹配不上就是 0 条，不报错）。
 
 ### 1.4 常见操作路径（表格）
@@ -130,7 +130,7 @@ flowchart TD
 | 垃圾回收 | `crates/tabby-index/src/indexer.rs` · `struct IndexGarbageCollector` `+0`；同文件 · `impl IndexGarbageCollector` · `garbage_collect` `+0` | 删已不存在的 source_id |
 | CLI | `crates/tabby-index-cli/src/main.rs` · `enum Commands` `+0` | inspect / bench / head |
 | 检索（EE 侧） | `ee/tabby-webserver/src/service/retrieval.rs` · `struct RetrievalService` `+0` | collect_relevant_code / docs |
-| 检索（代码搜索） | `crates/tabby/src/services/code.rs` · `impl CodeSearch` · `search_in_language` `+0`；`crates/tabby-common/src/index/code/mod.rs` · `code_search_query` `+0` | BM25 + embedding + RRF |
+| 检索（代码搜索） | `crates/tabby/src/services/code.rs` · `impl CodeSearchImpl` · `search_in_language` `+0`；`crates/tabby-common/src/index/code/mod.rs` · `code_search_query` `+0` | BM25 + embedding + RRF |
 | Reader 装载 | `crates/tabby/src/services/tantivy.rs` · `struct IndexReaderProvider` `+0` | 后台 open_in_dir 到 RwLock |
 | 调度 | `ee/tabby-webserver/src/service/background_job/mod.rs` · `start` `+0`；`ee/tabby-webserver/src/service/background_job/git.rs` · `impl SchedulerGitJob` · `cron` `+0` | @hourly / @daily / 10s 三流 |
 
@@ -270,7 +270,7 @@ format!("config:{id}")            // 例：config:XXXXXX
 
 ### 2.9 机制：检索与搜索 API
 
-**BM25 + embedding + RRF**（`crates/tabby-common/src/index/code/mod.rs` · `code_search_query` `+0`；`crates/tabby/src/services/code.rs` · `impl CodeSearch` · `search_in_language` `+0`）：
+**BM25 + embedding + RRF**（`crates/tabby-common/src/index/code/mod.rs` · `code_search_query` `+0`；`crates/tabby/src/services/code.rs` · `impl CodeSearchImpl` · `search_in_language` `+0`）：
 
 - reader 未就绪 → `CodeSearchError::NotReady`。
 - BM25 打 `chunk_tokens`（即 `chunk_body` 的分词倒排）；embedding 路按向量相似度；两路分数经 RRF 融合，`merge_code_responses_by_rank` 再按 `RANK_CONSTANT` 排序、`retain_at_most_two_hits_per_file` 每文件最多留 2 条。

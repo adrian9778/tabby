@@ -74,6 +74,7 @@ flowchart TB
     I --> J["提交 + 开 PR"]
     J --> K["审阅 + changie"]
     K --> L["合并 → 版本号 → release"]
+```
 
 ---
 
@@ -114,6 +115,7 @@ flowchart LR
     W --> G
     W --> CR
     MIG --> VAL
+```
 
 ### 11.1 Development Setup
 
