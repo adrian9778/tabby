@@ -507,3 +507,78 @@ flowchart TD
 - `docs/sourceReader/06-model-providers.md`（模型提供商集成，本章是它的下载深度展开）
 - `docs/readme.md`（本地安装/启停/模型目录实测）
 - `docs/sourceReader/03-core-crates.md`（tabby-download / tabby-common 归属）
+
+---
+
+## 4. 测试用最小模型清单（2026-12-18 增补）
+
+> **用途**：做下载/起服务/推理链路测试时，选**文件体积最小**的模型，下载快、占内存低、试错成本小。下表按**实测字节体积**（Q8_0 量化，`curl -IL` 跟随重定向取 `Content-Length`，2026-12-18 实测）升序排列，**不是**按参数名排——0.5B 基座比 0.5B-Instruct 还小（见注）。
+
+### 4.1 最小模型速查（按实测体积升序）
+
+| 排序 | 模型 ID（`--model` 值） | 用途 | 参数 | 实测体积 | 单片 URL（默认主机 huggingface.co） |
+|---|---|---|---|---|---|
+| ① 最小 | `Qwen2.5-Coder-0.5B` | 补全 FIM | 0.5B | **506 MB**（531,068,128 B） | `https://huggingface.co/ikw/Qwen2.5-Coder-0.5B-GGUF/resolve/main/qwen2.5-coder-0.5b-q8_0.gguf` |
+| ② | `Qwen3-0.6B` | 对话 Chat | 0.6B | 610 MB（639,446,688 B） | `https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf` |
+| ③ | `Qwen2.5-Coder-0.5B-Instruct` | 对话 Chat | 0.5B | 644 MB（675,710,848 B） | `https://huggingface.co/Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF/resolve/main/qwen2.5-coder-0.5b-instruct-q8_0.gguf` |
+| ④ | `StarCoder-1B` | 补全 FIM | 1B | 1.26 GB（1,318,591,424 B） | `https://huggingface.co/TabbyML/models/resolve/main/starcoderbase-1B.Q8_0.gguf` |
+| ⑤ | `Qwen2.5-Coder-1.5B` | 补全 FIM | 1.5B | 1.57 GB（1,646,573,056 B） | `https://huggingface.co/ikw/Qwen2.5-Coder-1.5B-GGUF/resolve/main/qwen2.5-coder-1.5b-q8_0.gguf` |
+
+**注（为什么「0.5B」不一定最小）**：体积由量化后权重大小决定，`Qwen2.5-Coder-0.5B` 基座（FIM 模板）实测 506 MB，比参数更多的 `Qwen3-0.6B`（610 MB）和 `0.5B-Instruct`（644 MB）都小；所以**要体积最小选 ①**，要「同名 0.5B 的对话版」选 ③。
+
+### 4.2 测试用最小三件套（补全 + 对话 + 嵌入）
+
+跑一条完整 `serve` 链路（`completion` / `chat` / `embedding` 三槽位）时，各取最小的一只：
+
+| 槽位 | 推荐模型 ID | 实测体积 | 理由 |
+|---|---|---|---|
+| completion（补全） | `Qwen2.5-Coder-0.5B` | 506 MB | 全表实测最小（506 MB） |
+| chat（对话） | `Qwen3-0.6B` | 610 MB | 最小对话模型（610 MB） |
+| embedding（语义检索，需 `TABBY_EMBEDDING_ENABLED=yes`） | `Nomic-Embed-Text` | 139 MB（146,146,432 B） | 两个嵌入模型里较小的一只 |
+
+> 嵌入模型备选：`Jina-Embeddings-V2-Code` 实测 165 MB（172,869,120 B，同为 `Q8_0`），比 Nomic 大；要最小选 Nomic。
+
+对应 `config.toml`（最小测试配置，`serve` 起来即自动下载）：
+
+```toml
+[model.completion.local]
+model_id = "Qwen2.5-Coder-0.5B"
+
+[model.chat.local]
+model_id = "Qwen3-0.6B"
+
+[model.embedding.local]
+model_id = "Nomic-Embed-Text"
+```
+
+> embedding 槽位默认关（`TABBY_EMBEDDING_ENABLED` 未设），不填 `embedding` 也可；填了则须同时 `TABBY_EMBEDDING_ENABLED=yes`，否则只配不用。
+
+### 4.3 手动预下载（最小一只）
+
+```bash
+# 体积最小的一只（补全，506 MB）
+tabby download --model Qwen2.5-Coder-0.5B
+
+# 或一次把三槽位都预下好
+tabby download --model Qwen2.5-Coder-0.5B
+tabby download --model Qwen3-0.6B
+tabby download --model Nomic-Embed-Text
+```
+
+落盘位置与 `tabby.json`、分片命名见 §2.5；`download` 子命令的实测行为（含缺陷 D1：CWD≠ggml 目录会对已完好模型误判重下）见 §1.6。
+
+### 4.4 体积依据
+
+§4.1/§4.2 的 URL 即注册表 `models.json` 各模型默认下载条目（本库 `tabby download` 实际拉的就是它们，量化一律 `Q8_0`），体积用 `curl -sIL`（跟随 302 到 LFS 真文件）取 `Content-Length`，2026-12-18 实测：
+
+| 模型 ID | 实测体积 |
+|---|---|
+| `Qwen2.5-Coder-0.5B` | 531,068,128 B（506 MB） |
+| `Qwen3-0.6B` | 639,446,688 B（610 MB） |
+| `Qwen2.5-Coder-0.5B-Instruct` | 675,710,848 B（644 MB） |
+| `StarCoder-1B` | 1,318,591,424 B（1.26 GB） |
+| `Qwen2.5-Coder-1.5B` | 1,646,573,056 B（1.57 GB） |
+| `Nomic-Embed-Text` | 146,146,432 B（139 MB） |
+| `Jina-Embeddings-V2-Code` | 172,869,120 B（165 MB） |
+
+与 §1.6 已记录的「Qwen2.5-Coder-1.5B = 1.6GB」一致（本表实测 1.57 GB）。参数规模取自注册表 `models.json` 的模型名（`Q8_0` 量化约 1.06 B/param）。
