@@ -11,7 +11,7 @@
 | 1 | `tabby serve` 启动链路：配置载入、参数覆盖、模型就绪、服务装配、路由挂载、监听 | [serve 启动流程](topic-serve-startup.md) §1.2、§2.3、§2.5、§2.6 | 主流程图 + 编号讲解 + 锚点表三段式 |
 | 2 | CLI 参数与子命令（`tabby serve/download`、`tabby-index-cli inspect/bench/head`） | [命令行参数与子命令](topic-cli-args-subcommands.md) §1.4–§1.7、§2.2–§2.5 | 含退出码矩阵与隐藏/feature 门禁 |
 | 3 | 模型下载、校验（SHA-256）、续传、缓存落盘 | [模型下载](topic-model-download.md) 全篇 | 含缺陷 D1（裸文件名相对 CWD 校验）与最小测试模型清单 |
-| 4 | `llama-server` 二进制构建（build.rs → CMake → vendored llama.cpp）与运行期看护 | [llama-server](topic-llama-server.md) 全篇；[serve 启动流程](topic-serve-startup.md) §2.9 | 两篇分工：构建/生命周期 vs 启动链路中的那一步 |
+| 4 | `llama-server` 二进制构建（build.rs → CMake → vendored llama.cpp）与运行期看护 | [llama-server](topic-llama-server.md) 全篇（含 §2.3 `create_completion_and_chat` 函数级详解）；[serve 启动流程](topic-serve-startup.md) §2.9 | 两篇分工：构建/生命周期 vs 启动链路中的那一步 |
 | 5 | 补全与对话的 HTTP 面：路由、中间件、SSE、状态码 | [API 服务](topic-api-server.md) §1.3–§1.5、§2.6–§2.11 | 含 120 次/分限流判据、Stream ended 特判 |
 | 6 | 一次对话的完整链路（OSS 直通 vs EE Answer Engine RAG） | [一次对话的完整生命周期](topic-chat-lifecycle.md) §1.5、§2.0–§2.2 | 双视角；含检索/鉴权/持久化 |
 | 7 | 数据持久化面：SQLite（连接/迁移/备份/DAO/事务/缓存）、事件双写、tantivy 索引、落盘文件 | [数据库与存储相关操作](topic-database-storage.md) 全篇 | 含"本项目无 Redis"查证、26 表 ↔ DAO 对照 |
