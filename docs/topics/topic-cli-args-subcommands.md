@@ -1,6 +1,6 @@
 # 专题：命令行参数与子命令（`tabby` 与 `tabby-index-cli` 两个二进制、5 个子命令、11 个参数）
 
-> **代码基准**：`adrian@338a6fb92`（核实日期 2026-12-17；工作区相对该提交**无源码改动**，仅有 `docs/` 下的未提交文档改动，不影响本篇结论）。版本号 `0.33.0-dev.0`。
+> **代码基准**：`adrian@0f096c276`（核实日期 2026-12-17；工作区相对该提交**无源码改动**，仅有 `docs/` 下的未提交文档改动，不影响本篇结论）。版本号 `0.33.0-dev.0`。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff。
 > **范围**：覆盖仓库里**全部**通过命令行接收参数的可执行程序：`crates/tabby`（`tabby serve` / `tabby download`，含两个隐藏参数）、`crates/tabby-index-cli`（`inspect` / `bench` / `head`）。逐个写清：参数名与取值类型、默认值、必填与依赖关系、参数在哪个符号里被消费、参数如何变成运行时配置、解析失败时的退出码与输出、以及参数与 `config.toml`/环境变量之间的**优先级与冲突**。
 > **不覆盖**：`serve` 之后的请求处理链路（见 [API 服务](topic-api-server.md) 与 [serve 启动流程](topic-serve-startup.md)）；模型下载的重试与校验细节（见 [模型下载](topic-model-download.md)）；`llama-server` 自身的命令行（它是子进程，参数由 `LlamaCppSupervisor` 拼，不是用户参数，见 [llama-server](topic-llama-server.md)）；IDE 扩展侧的 CLI（不在本仓库）。
 > **术语约定**：子命令（subcommand，写在 `tabby` 后面的第一个词，如 `serve`）；位置参数（positional，不带 `--` 的裸值）；参数解析器（clap，Rust 的库，把 `argv` 变成结构体）；隐藏参数（`hide = true`，能被使用但不出现在 `--help` 里）；feature（Cargo 的编译期开关，决定某段代码/某个参数是否被编译进二进制）；TABBY_ROOT（数据根目录，默认 `~/.tabby`，用环境变量 `TABBY_ROOT` 覆盖）。
@@ -151,7 +151,7 @@ Options:
 
 | 参数 | 取值类型 | 默认 | 必填 | 生效位置 |
 |---|---|---|---|---|
-| `-i, --index-dir <INDEX_DIR>` | `PathBuf` | 无（缺省用 `$TABBY_ROOT/index`） | 否 | `main` `+2` 处 `unwrap_or(tabby_common::path::index_dir())`，之后传给三个子命令 |
+| `-i, --index-dir <INDEX_DIR>` | `PathBuf` | 无（缺省用 `$TABBY_ROOT/index`） | 否 | `crates/tabby/src/main.rs` · `main` `+2` 处 `unwrap_or(tabby_common::path::index_dir())`，之后传给三个子命令 |
 
 **`inspect`**：无参数。**`bench`**：`-q, --queries <QUERIES>`（`PathBuf`，必填）、`-n, --num-repeat <NUM_REPEAT>`（`usize`，默认 1）。**`head`**：`-n, --num-docs <NUM_DOCS>`（`usize`，默认 1）、`-c, --corpus <CORPUS>`（`String`，默认 `code`）。
 
@@ -366,7 +366,7 @@ sequenceDiagram
 | ROCm | `--features rocm` | `-ngl <n>` |
 | Vulkan | `--features vulkan` | `-ngl <n>` |
 
-`build.rs` 里对应分支：macOS 的 Metal `+15`、CUDA 的 `GGML_CUDA` `+24`（在 macOS 上被显式关掉并打 `cargo:warning=Ignoring 'cuda' feature on macOS`）、ROCm 的 `GGML_HIPBLAS` `+35`、Vulkan 的 `GGML_VULKAN` `+62`。`LlamaCppSupervisor::new` 里 `-ngl` 只在 `num_gpu_layers > 0` 时追加（`+55`），`-fa` 只在 `enable_fast_attention` 为真时追加（`+70`）。
+`build.rs` 里对应分支：macOS 的 Metal `+15`、CUDA 的 `GGML_CUDA`（在 macOS 上被显式关掉并打 `cargo:warning=Ignoring 'cuda' feature on macOS`）、ROCm 的 `GGML_HIPBLAS`、Vulkan 的 `GGML_VULKAN`。`LlamaCppSupervisor::new` 里 `-ngl` 只在 `num_gpu_layers > 0` 时追加（`+55`），`-fa` 只在 `enable_fast_attention` 为真时追加（`+70`）。
 
 所以：**用 CPU-only 编译出来的二进制，`--device cuda` 不会报错、不会失败，只是把 `-ngl 9999` 传给一个没有 CUDA 的 llama-server**，表现为推理跑在 CPU 上或直接子进程起不来。这是「参数被接受 ≠ 参数生效」的典型例子，也是唯一需要看编译方式才能解释的参数。
 
@@ -383,7 +383,7 @@ sequenceDiagram
 
 | 影响点 | 开管理面（默认） | `--no-webserver` |
 |---|---|---|
-| EE 库初始化 | `Webserver::new` 建 SQLite（`serve.rs` `+24`） | 跳过 |
+| EE 库初始化 | `Webserver::new` 建 SQLite（`crates/tabby/src/serve.rs` · `main` `+24`） | 跳过 |
 | 事件日志 | `ws.logger()`（双写库） | 只有文件路 |
 | `/v1beta/server_setting` | 由 EE 路由提供 | 由 OSS 路由提供（`api_router` `+96`） |
 | `/v1/completions` 的仓库白名单扩展 | 不加 `AllowedCodeRepository` 扩展 | 加（`api_router` `+48`） |
@@ -397,7 +397,7 @@ sequenceDiagram
 | `bench` | `run_bench_cli` `+0` → `run_bench` `+0` | `Index::open_in_dir` `+5`（失败被包成 `String` 再转 `anyhow`） | 先打三行头（Index/Query/分隔线）；`read_query_file` 逐行读；`QueryParser::parse_query` 失败直接 `panic!` `+23`；`TopDocs::with_limit(10)` 固定 10 | `SEARCH` 表（query/num hits/微秒）与 `FETCH STORE` 表 |
 | `head` | `run_head_cli` `+0` | `Index::open_in_dir` `+1` | 按 `corpus` 字段的 term 遍历 postings `+12~+36`；跳过已删除文档 `+21`；达到 `num_docs` 即 `break 'outer` `+31` | 每篇一行 JSON（`to_json_value` 把单元素数组拆成标量 `+52~+58`） |
 
-三者共同点：**都只读**，都不写索引；`-i` 缺省落到 `$TABBY_ROOT/index`（`main` `+2`），所以不传 `-i` 时它看的是**当前服务正在用的那份索引**。这点很关键：服务运行中索引目录被 tantivy 加了写锁，`inspect/head` 打开时会尝试拿读锁，在受限环境（沙箱、只读挂载）下会看到 `Failed to acquire Lockfile: ... PermissionDenied`——这是**环境限制**而不是索引损坏，实测见 §3.1。
+三者共同点：**都只读**，都不写索引；`-i` 缺省落到 `$TABBY_ROOT/index`（`crates/tabby/src/main.rs` · `main` `+2`），所以不传 `-i` 时它看的是**当前服务正在用的那份索引**。这点很关键：服务运行中索引目录被 tantivy 加了写锁，`inspect/head` 打开时会尝试拿读锁，在受限环境（沙箱、只读挂载）下会看到 `Failed to acquire Lockfile: ... PermissionDenied`——这是**环境限制**而不是索引损坏，实测见 §3.1。
 
 ### 2.7 开发实现图
 
@@ -494,7 +494,7 @@ flowchart LR
 | 无可用本地端口（30888..40000 全占） | `get_available_port` | `supervisor.rs` · `get_available_port` `+0`（`expect`） | `101` |
 | 模型 id 段数不对 | `parse_model_id` | `registry.rs` · `parse_model_id` `+7`（`panic!`） | `101` |
 | 模型名不在注册表 | `get_model_info` | `registry.rs` · `get_model_info` `+3~+7`（`panic!`） | `101` |
-| 下载失败重试耗尽 | `download_model` 的 handler | `tabby-download/src/lib.rs` · `download_model` `+14`（`panic!`） | `101` |
+| 下载失败重试耗尽 | `download_model` 的 handler | `crates/tabby-download/src/lib.rs` · `download_model` `+14`（`panic!`） | `101` |
 | 模型能力与用途不匹配（如给 chat 槽位一个无 chat template 的模型） | `validate_model_kind` | `tabby-download/src/lib.rs` · `download_model` `+6~+12`（`unwrap`） | `101` |
 | 索引目录不存在 | `Index::open_in_dir` | `inspect.rs` · `run_inspect_cli` `+1` | `1` |
 | bench 查询文件读不了 | `read_query_file` | `bench.rs` · `run_bench` `+9~+10` | `1` |
@@ -512,8 +512,8 @@ flowchart LR
 | `context_size` `4096` | `config.rs` · `default_context_size` `+0` | 建议外置为 `--context-size`（长上下文模型需要） |
 | OTLP 导出超时 `3s` | `otel.rs` · `init_tracer_provider` `+3` | 可接受 |
 | 心跳周期 `3000s` | `serve.rs` · `start_heartbeat` `+11` | 可接受 |
-| 模型下载源 `huggingface.co` | `tabby-download/src/lib.rs` · `get_download_host` `+1` | 有环境变量 `TABBY_DOWNLOAD_HOST` 可改，但**没有 CLI 参数** |
-| 每个 HTTP 模型实例的限流 `6000/min` | `llama-cpp-server/src/lib.rs` · `build_rate_limit_config` `+0` | 写死，不暴露 |
+| 模型下载源 `huggingface.co` | `crates/tabby-download/src/lib.rs` · `get_download_host` `+1` | 有环境变量 `TABBY_DOWNLOAD_HOST` 可改，但**没有 CLI 参数** |
+| 每个 HTTP 模型实例的限流 `6000/min` | `crates/llama-cpp-server/src/lib.rs` · `build_rate_limit_config` `+0` | 写死，不暴露 |
 
 **未处理的失败模式**
 

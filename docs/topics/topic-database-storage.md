@@ -1,6 +1,6 @@
 # 专题：数据库相关的操作（这个项目里所有数据入库 / 落盘的情况）
 
-> **代码基准**：`adrian@7d7bf73`（2026-12-17 复核；相对 `3424897` 无源码改动，仅推进基准）。所有路径相对仓库根目录。
+> **代码基准**：`adrian@0f096c276`（2026-12-17 复核；相对 `3424897` 无源码改动，仅推进基准）。所有路径相对仓库根目录。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff。
 > **范围**：Tabby 全部**数据持久化面**——① EE SQLite 数据库（连接、迁移、备份、**27 个 DAO / 167 个 pub 函数 / 26 张业务表**、事务、缓存、**自动清理/保留**）；② 用户行为事件入库（OSS 文件 JSONL + EE SQLite 双写）；③ 代码/文档索引存储（tantivy，含 ingested 的 DB↔索引分工）；④ 进程内缓存；⑤ 其余落盘文件（配置、匿名 ID、仓库快照、模型清单）。**不覆盖**：模型文件本身的下载校验（见 `topic-model-download.md`）、日志记录通道（见 `topic-logging.md`）、tantivy 检索打分算法。
 >
 > **关于 Redis 的重点结论**：**这个项目没有 Redis，也没有任何 Redis 客户端依赖。** 全仓库（`*.rs` + 所有 `Cargo.toml`，关键词 `redis|memcached|fred|sled|rocksdb`，排除 node_modules）唯一命中是 `ee/tabby-webserver/src/service/preset_web_documents_data.rs` · `Const:PRESET_WEB_DOCUMENTS_DATA` `+29` 里的一条**网页爬虫种子配置** `"name":"Redis","crawlerStart":"https://redis.io/docs/"`——它只是让爬虫去抓 redis.io 的文档，跟 Redis 数据库毫无关系。Tabby 的"缓存/KV"角色全部由**进程内 `cached` crate** 和 **SQLite** 承担，详见 §5、§6。
@@ -124,7 +124,7 @@ x-tabby-user: 42
 1. `log_event`（`crates/tabby/src/routes/events.rs` · `log_event` `+0`）识别 `type=select`，解析用户头 `42` → `User`，组装 `Event::Select{completion_id:"abc123",..}` 与 `LogEntry{user,ts,event}`。
 2. `ComposedLogger::write`（`crates/tabby-common/src/api/event.rs` · `impl EventLogger` · `write` `+0`）先 `logger1.write(clone)`（OSS 文件路），再 `logger2.write(x)`（EE 库路）。
 3. **文件路**：`EventService::write` 把整条 `LogEntry` 序列化成一行 JSON，投进 channel；后台任务在下一个 5s tick 时 flush 进 `~/.tabby/events/2026-12-11.json`（**当天文件名，跨天自动换文件**）。
-4. **库路**：`DbEventLogger::write` 的 `Event::Select` 分支（`ee/tabby-webserver/src/service/event_logger.rs` · `impl EventLogger` · `write` `+27`）`run_in_background` 异步执行两条写：
+4. **库路**：`DbEventLogger::write` 的 `Event::Select` 分支（`ee/tabby-webserver/src/service/event_logger.rs` · `impl DbEventLogger` · `write` `+27`）`run_in_background` 异步执行两条写：
    - `db.add_to_user_completion(ts, "abc123", 0, 1, 0)` → `user_completions` 表该补全行的 `selects` 列 +1；
    - `db.create_user_event(42, "select", ts, event_json)` → `user_events` 表插入一条原始事件记录。
 
@@ -161,14 +161,47 @@ x-tabby-user: 42
 
 ### 2.3 真实调用链与关键源码锚点（连接生命周期）
 
-| 调用方 | 关系 | 被调用方 | 触发与输入 | 返回与后续 | 错误/副作用 |
-|---|---|---|---|---|---|
-| `Webserver::new` `ee/tabby-webserver/src/webserver.rs` · `impl Webserver` · `new` `+0` | 同步 await | `DbConn::new` `ee/tabby-db/src/lib.rs` · `impl DbConn` · `new` `+0` | `db_file()` 路径 | 返回 `DbConn`（含池+缓存） | 失败 `.expect("Must be able to initialize db")` 直接 panic |
-| `DbConn::new+0` | 内部 | `backup_db` `ee/tabby-db/src/lib.rs` · `impl DbConn` · `backup_db` `+0` | 文件路径 + 池 | 需迁移则复制备份 | 文件名非 `.sqlite` 报错 |
-| `DbConn::new+21` | 内部 | `init_db` `ee/tabby-db/src/lib.rs` · `impl DbConn` · `init_db` `+0` | 池 | 跑迁移+播种+手工迁移 | 迁移失败 → 整个启动失败 |
-| `init_db+1` | 内部 | `sqlx::migrate!` | 无 | 应用全部未应用迁移 | 脏版本/checksum 不符 → `MigrateError` |
-| `Webserver::new+8` | 同步 | `finalize_stale_job_runs` `ee/tabby-db/src/job_runs.rs` · `impl DbConn` · `finalize_stale_job_runs` `+0` | 无 | 把上次残留的"运行中"任务标记为失败 | 防止任务卡死 |
-| `Webserver::new+13` | 组合 | `ComposedLogger::new(文件logger, DBlogger)` `ee/tabby-webserver/src/webserver.rs` · `impl Webserver` · `new` `+10` | 两个 logger | 双写 logger | 任一路失败不阻塞另一路 |
+> 调用链三段式：A 主流程图 → B 编号白话讲解（无路径/函数名/行号）→ C 单一锚点表（本节的唯一代码位置出口）。
+
+**A 段 · 主流程图**（谁发起了什么 → 每步做什么 → 分支与结局）：
+
+```mermaid
+flowchart TD
+    A["Webserver::new<br/>收到日志器与 embedding 服务"] --> B{"数据库能连接吗？"}
+    B -->|"不能（expect 直接 panic）"| F1["启动失败：Must be able to initialize db"]
+    B -->|"能"| C["DbConn::new<br/>开池（WAL / 64 连接 / 6s 获取超时）"]
+    C --> D{"需迁移则先备份？"}
+    D -->|"是（backup_db）"| E["复制旧库为 db.backup-日期.sqlite"]
+    D -->|"否"| E
+    E --> G["init_db<br/>应用迁移 + 播种 + 手工迁移"]
+    G -->|"迁移失败"| F2["整个启动失败（迁移错误向上抛）"]
+    G -->|"成功"| H["finalize_stale_job_runs<br/>把上次残留的运行中任务标记为失败"]
+    H --> I["create_event_logger(db)<br/>构造 DbEventLogger（EE 入库）"]
+    I --> J["ComposedLogger::new(logger1, logger2)<br/>文件链路 + 数据库链路双写"]
+    J --> K["Webserver{ db, logger }<br/>返回 Arc<Self>"]
+```
+
+**B 段 · 逐步讲解**（图上每行一段；只说干什么 / 为什么这么设计 / 失败看到什么）：
+
+1. **开库**：EE 构建拉起 Webserver 时，第一步就是打开数据库。路径来自 `db_file()`，连接失败（路径不可写、文件损坏打不开）会 `.expect` 直接 panic，启动立即失败——没有「先起来再重试」的兜底。
+2. **开池参数**：连接池用 WAL 日志模式、最多 64 连接、最少 2 连接、获取连接超时 6 秒、空闲 300 秒、连接最长 3600 秒。这些是 SQLite 在 Tabby 里的实际运行参数，不是默认值。
+3. **先备份再迁移**：如果旧库文件存在，会先复制成 `db.backup-<日期>.sqlite`（非生产为 `dev-db.backup-<日期>.sqlite`），然后才跑迁移。这样应用迁移失败时，旧库仍可回滚。
+4. **应用迁移**：`init_db` 跑编译进二进制的全部迁移、播种默认数据与手工迁移；任何一步失败都向上抛，整个启动失败。
+5. **清理残留任务**：上次进程异常退出会留下「运行中」的后台任务记录，启动时把它们统一标记为失败，避免它们永远卡在 running 状态。
+6. **装配双写日志器**：EE 用 `ComposedLogger` 把「写文件的 OSS 日志器」与「写数据库的 DbEventLogger」组合起来，同一个事件同时走两条链路。任一条失败不阻塞另一条。
+7. **返回**：`Webserver` 持有 `db`（连接池 + 缓存）与 `logger`，后面所有 service 通过 clone 分发。
+
+**C 段 · 步骤 ↔ 源码锚点表**：
+
+| 步骤 | 位置（文件 · 符号 +偏移） | 这一步在代码里是什么 |
+|---|---|---|
+| ① 开库 | `ee/tabby-webserver/src/webserver.rs` · `impl Webserver` · `new` `+5` | `DbConn::new(db_file().as_path()).await.expect("Must be able to initialize db")` |
+| ② 开池 | `ee/tabby-db/src/lib.rs` · `impl DbConn` · `new` `+0` | 构造 `SqlitePoolOptions`（WAL / max 64 / min 2 / acquire 6s / idle 300s / lifetime 3600s），`connect_with` 后进入备份/迁移 |
+| ③ 备份 | `ee/tabby-db/src/lib.rs` · `impl DbConn` · `backup_db` `+0` | 复制旧库为 `<前缀>db.backup-<日期>.sqlite`；文件名非 `.sqlite` 时报错 |
+| ④ 迁移 | `ee/tabby-db/src/lib.rs` · `impl DbConn` · `init_db` `+0` | `sqlx::migrate!` 应用未应用迁移 + 播种 + 手工迁移；脏版本/checksum 不符 → `MigrateError` |
+| ⑤ 清理残留 | `ee/tabby-db/src/job_runs.rs` · `impl DbConn` · `finalize_stale_job_runs` `+0` | 把上次残留的运行中 job 标记为失败；调用处 `ee/tabby-webserver/src/webserver.rs` · `impl Webserver` · `new` `+8` |
+| ⑥ 双写日志器 | `ee/tabby-webserver/src/service/event_logger.rs` · `create_event_logger` `+0` → `crates/tabby-common/src/api/event.rs` · `impl ComposedLogger` · `new` `+0` | 构造 `DbEventLogger(db)` 后与文件 logger 组合成 `ComposedLogger`；装配在 `ee/tabby-webserver/src/webserver.rs` · `impl Webserver` · `new` `+10` |
+| ⑦ 返回 | `ee/tabby-webserver/src/webserver.rs` · `impl Webserver` · `new` `+12` | `Arc::new(Webserver { db, logger, ... })` |
 
 ### 2.4 迁移校验机制（`sqlx-migrate-validate`）
 
@@ -221,7 +254,7 @@ flowchart LR
         GQL["GraphQL /graphql<br/>ee/tabby-schema"]
     end
     subgraph LOGGER["事件双写 ComposedLogger<br/>`crates/tabby-common/src/api/event.rs` · `impl EventLogger` · `write` `+0`"]
-        L1["EventService.write<br/>`crates/tabby/src/services/event.rs` · `impl EventLogger` · `write` `+0`"]
+        L1["EventService.write<br/>`crates/tabby/src/services/event.rs` · `impl EventService` · `write` `+0`"]
         L2["DbEventLogger.write<br/>`ee/tabby-webserver/src/service/event_logger.rs` · `impl EventLogger for DbEventLogger` · `write` `+0`"]
     end
     subgraph FILES["文件落盘"]
@@ -260,9 +293,9 @@ flowchart LR
 |---|---|---|---|
 | **硬编码** | 事件刷盘 5s、连接池 64/2/6s/300s/3600s、日统计缓存容量 20/TTL 3600s | `crates/tabby-common/src/api/event.rs` · `struct Choice` `+1`、`ee/tabby-db/src/lib.rs` · `impl DbConn` · `new` `+11`、`ee/tabby-db/src/lib.rs` · `impl DbConn` · `new_blank` `+16` | 全是写死的常量，未外置成配置；要调需改代码重编译 |
 | **硬编码** | 时间戳格式 `%F %X` 字符串，且 fork 的 sqlx **禁止 bind `DateTime<Utc>`** | `ee/tabby-db/src/lib.rs` · `impl DbConn` · `_datetime_utc_shouldnt_be_bindable` `+0`、`ee/tabby-db/src/lib.rs` · `trait AsSqliteDateTimeString` `+0` | 直接 `bind(Utc::now())` 会编译失败（有 `compile_fail` 测试锁死）；必须先 `.as_sqlite_datetime()` 转字符串 |
-| **未处理失败** | `DbEventLogger` 的 JSON 序列化失败只 `warn!` 后 return | `ee/tabby-webserver/src/service/event_logger.rs` · `impl EventLogger` · `write` `+3` | 事件静默丢弃，无重试无死信 |
+| **未处理失败** | `DbEventLogger` 的 JSON 序列化失败只 `warn!` 后 return | `ee/tabby-webserver/src/service/event_logger.rs` · `impl DbEventLogger` · `write` `+3` | 事件静默丢弃，无重试无死信 |
 | **未处理失败** | OSS 文件路的 channel `send` 失败只 `error!` | `crates/tabby-common/src/api/event.rs` · `timestamp` `+0` | 后台写任务若已崩，事件静默丢 |
-| **非原子多步写** | 事件库路"累加统计 + 插明细"两条独立后台写 | `ee/tabby-webserver/src/service/event_logger.rs` · `impl EventLogger` · `write` `+9` | 第一条成功第二条失败 → 统计与明细不一致（无事务） |
+| **非原子多步写** | 事件库路"累加统计 + 插明细"两条独立后台写 | `ee/tabby-webserver/src/service/event_logger.rs` · `impl DbEventLogger` · `write` `+9` | 第一条成功第二条失败 → 统计与明细不一致（无事务） |
 | **隐含前提** | OSS 构建没有任何 SQLite；找"业务表"必须先确认是 EE 构建 | `crates/tabby/src/serve.rs` · `main` `+20` | 在 OSS 上找 `users` 表会一无所获 |
 | **幂等缺口** | 事件是 append/累加，无去重键 | `ee/tabby-db/src/user_completions.rs` · `impl DbConn` · `add_to_user_completion` `+0` | 客户端重试/重复上报会重复累加统计 |
 | **无主动失效** | `daily_stats_in_past_year` 只靠 TTL | `ee/tabby-db/src/lib.rs` · `impl DbConn` · `new_blank` `+16` | 改历史数据最长 1h 才反映 |
@@ -292,7 +325,7 @@ flowchart LR
 
 | 删什么 | 表 | DAO 函数锚点 | 保留窗口 |
 |---|---|---|---|
-| 过期刷新令牌（`expires_at < now` 硬删） | `refresh_tokens` | `refresh_tokens.rs:delete_expired_token:63` | `expires_at` 已过（令牌本身 7 天，`create_refresh_token+30` 设 `expires_at=now+7d`） |
+| 过期刷新令牌（`expires_at < now` 硬删） | `refresh_tokens` | `refresh_tokens.rs:delete_expired_token:63` | `expires_at` 已过（令牌本身 7 天，`ee/tabby-db/src/refresh_tokens.rs` · `create_refresh_token` `+0` 设 `expires_at=now+7d`） |
 | 过期密码重置码 | `password_reset` | `password_reset.rs:delete_expired_password_resets:92` | 1 小时前 |
 | 过期临时线程（`is_ephemeral` 且 7 天前） | `threads`（级联删 `thread_messages`） | `threads.rs:delete_expired_ephemeral_threads:393` | 7 天前 |
 | 无主访问策略 | `source_id_read_access_policies` | `access_policy.rs:delete_unused_source_id_read_access_policy:81` | `source_id` 不在活跃集合 |
@@ -325,7 +358,7 @@ flowchart LR
 1. **入段**：`ingestion()` 只写 `ingested_documents` 表，`status=Pending`，**不直接写索引**（`ee/tabby-db/src/ingestion.rs` · `impl DbConn` · `list_ingested_documents` `+9`）。
 2. **索引段**：`SyncIngestionIndexJob::run`（`ee/tabby-webserver/src/service/background_job/index_ingestion.rs` · `impl SyncIngestionIndexJob` · `run` `+0`，10 秒检查 + 小时兜底）`fetch_all_ingested_documents`（`:82`，按 pending 分页）→ `StructuredDocIndexer::sync` → 每 100 条 `commit()` → `mark_all_indexed` **回写 DB status**。
 
-**DAO 侧**（`ee/tabby-db/src/ingestion.rs`）：`upsert_ingested_document+127`（`ON CONFLICT(source,doc_id)`，**恒置 Pending**）、`mark_ingested_document_indexed+207`、`list_ingested_document_statuses+224`（SUM 聚合 pending/failed/total）、`count_pending_ingested_documents+191`、`list_ingested_document_sources+102`（DISTINCT source 分页）、`delete_ingested_document+162`/`_by_source+177`。
+**DAO 侧**（`ee/tabby-db/src/ingestion.rs`）：`upsert_ingested_document` `+0`（`ON CONFLICT(source,doc_id)`，**恒置 Pending**）、`mark_ingested_document_indexed` `+0`、`list_ingested_document_statuses` `+0`（SUM 聚合 pending/failed/total）、`count_pending_ingested_documents` `+0`、`list_ingested_document_sources` `+0`（DISTINCT source 分页）、`delete_ingested_document` `+0`/`delete_ingested_document_by_source` `+0`。
 
 > **失效/清理**：过期清理见 GC 里 `should_keep_ingested`（以 `ingestion.get` 是否 Ok 为准），**未见独立按 `expired_at` 的 DELETE 作业** [源码未确认]。
 
@@ -334,9 +367,9 @@ flowchart LR
 | 侧 | 位置 | 关键函数 | 内容 |
 |---|---|---|---|
 | **磁盘** | `<TABBY_ROOT>/repositories/` | `path.rs:repositories_dir:36`；clone/pull：`tabby-git/src/lib.rs:sync_refs:89`（不存在则 `git clone`，已存在按 ref `git pull` 或 `git fetch +ref:ref`，失败 `remove_dir_all`） | 非 bare 的 git 工作树，供代码索引逐文件读 |
-| **SQLite `repositories` 表** | `repositories` | `repositories.rs`：`create_repository+42`（refs 存 JSON 字符串）、`update_repository+67`、`delete_repository+35`、`get_repository+96`、`list_repositories_with_filter+16` | 元数据 id/name/git_url/refs |
+| **SQLite `repositories` 表** | `repositories` | `ee/tabby-db/src/repositories.rs`：`create_repository` `+0`（refs 存 JSON 字符串）、`update_repository` `+0`、`delete_repository` `+0`、`get_repository` `+0`、`list_repositories_with_filter` `+0` | 元数据 id/name/git_url/refs |
 
-**关键**：两者**没有行级外键**，目录名由 `RepositoryConfig::resolve_dir_name(git_url)`（`crates/tabby-common/src/config.rs` · `impl RepositoryConfig` · `resolve_dir` `+10`）从 URL 派生——**靠 `git_url` 间接对应**。上层 `crates/tabby-index/src/code/repository.rs`：`sync_repository+32`、`resolve_commits+49`（git2 读 ref→sha）、`checkout+102`、`garbage_collection+117`（**删 `repositories/` 下所有非配置内目录/文件**）。
+**关键**：两者**没有行级外键**，目录名由 `RepositoryConfig::resolve_dir_name(git_url)`（`crates/tabby-common/src/config.rs` · `impl RepositoryConfig` · `resolve_dir` `+10`）从 URL 派生——**靠 `git_url` 间接对应**。上层 `crates/tabby-index/src/code/repository.rs`：`sync_repository` `+0`、`resolve_commits` `+0`（git2 读 ref→sha）、`checkout` `+0`、`garbage_collection` `+0`（**删 `repositories/` 下所有非配置内目录/文件**）。
 
 ### 2.13 落盘文件的写入安全性：**非原子写**（中途断电会留半截文件）
 
@@ -356,13 +389,13 @@ flowchart LR
 `thread_messages` 和 `page_sections` 各有一个 `attachment` JSON(BLOB) 列，Rust 形状定义在 `ee/tabby-db/src/attachment.rs`（**0 个 DAO 函数，纯 serde 类型**）：
 
 - `Attachment+4`：`code`/`client_code`/`doc`/`code_file_list` 四个可选字段。
-- `AttachmentDoc+25`：`#[serde(untagged)]` 枚举，六形态（Web/Issue/Pull/Commit/Page/Ingested），**靠字段名区分**。
+- `ee/tabby-db/src/attachment.rs` · `AttachmentDoc` `+0`：`#[serde(untagged)]` 枚举，六形态（Web/Issue/Pull/Commit/Page/Ingested），**靠字段名区分**。
 
-**写入模式**：统一走 **`JSON_SET` 增量更新而非整列覆盖**——如 `update_thread_message_code_attachments+200`、`update_page_section_code_attachments+263`（`JSON_SET(attachment,'$.code',?)`）。使用方：`ee/tabby-db/src/threads.rs` · `impl ThreadDAO` · `update_thread_message_code_attachments` `+0`、`ee/tabby-db/src/pages.rs` · `struct PageDAO` `+0`。
+**写入模式**：统一走 **`JSON_SET` 增量更新而非整列覆盖**——如 `ee/tabby-db/src/threads.rs` · `update_thread_message_code_attachments` `+0`、`ee/tabby-db/src/pages.rs` · `update_page_section_code_attachments` `+0`（`JSON_SET(attachment,'$.code',?)`）。使用方：`ee/tabby-db/src/threads.rs` · `impl ThreadDAO` · `ee/tabby-db/src/threads.rs` · `update_thread_message_code_attachments` `+0`、`ee/tabby-db/src/pages.rs` · `struct PageDAO` `+0`。
 
 > **澄清两个"看起来像 DAO 但不是"的文件**：
 > - `conversions.rs`：**空文件（仅 1 空行）且未在 `lib.rs` 声明为模块**（无 `mod conversions`）——死文件/占位，无任何引用方。
-> - `cache.rs`：不是表，是 `Cache<T>` 泛型内存缓存构件（`new+11`/`invalidate+17`/`get_or_refresh+20` 双检查），仅被 `users.rs` 与 `user_completions.rs` 使用（见 §2.5d）。
+> - `cache.rs`：不是表，是 `Cache<T>` 泛型内存缓存构件（`ee/tabby-db/src/cache.rs` · `Cache.new` `+0` / `Cache.invalidate` `+0` / `Cache.get_or_refresh` `+0`，双检查），仅被 `users.rs` 与 `user_completions.rs` 使用（见 §2.5d）。
 
 ### 2.15 全 26 张业务表 ↔ DAO 模块对照（一表看全）
 

@@ -1,6 +1,6 @@
 # 专题：MCP 代码搜索服务（`tabby-mcp-server`）
 
-> **代码基准**：`adrian@7d7bf73`（2026-12-17 核对；相对 `3424897` 无源码改动，仅推进基准）。相关文件：`crates/tabby-mcp-server/src/lib.rs`（711 行）、`crates/tabby-mcp-server/Cargo.toml`、`crates/tabby/src/serve.rs`、`crates/tabby-common/src/config.rs`。
+> **代码基准**：`adrian@0f096c276`（2026-12-17 核对；相对 `3424897` 无源码改动，仅推进基准）。相关文件：`crates/tabby-mcp-server/src/lib.rs`（711 行）、`crates/tabby-mcp-server/Cargo.toml`、`crates/tabby/src/serve.rs`、`crates/tabby-common/src/config.rs`。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff。
 > **范围**：讲清 Tabby 如何把 `config.toml` 里的每个 `[[repositories]]` 暴露成独立的 MCP（Model Context Protocol）代码搜索服务——启用条件、路径怎么来、四个工具各自做什么、返回体有什么预算、错误如何呈现，以及它和 EE 每小时建索引那条链路如何靠 `source_id` 对齐。**不覆盖**：`tabby serve` 的整体启动顺序（见 [serve 启动流程](topic-serve-startup.md)）、Tantivy 索引怎么建（见 [10-indexing-system](../sourceReader/10-indexing-system.md)）、MCP 协议本身的 JSON-RPC 规范。
 > **术语**：**MCP** = Model Context Protocol，一个让 AI 客户端（Claude Code、Cursor 等）挂载外部工具/数据源的开放协议；**slug** = 由仓库显示名派生的 URL 片段，决定 `/mcp/<slug>` 这个路径；**aggregate** = 多仓库时额外挂的 `/mcp/all` 扇出端点；**RRF** = Reciprocal Rank Fusion，把 embedding 召回与 BM25 两路排序融合成一个分数。
 
@@ -17,10 +17,10 @@
 | # | 结论 | 证据 |
 |---|------|------|
 | 1 | **没有 `TABBY_MCP_TOKEN` 就没有 MCP**。`routes()` 读到该变量失败时直接 `warn!` 并返回空 `Router`，不是「挂了但拒绝」，是「根本没挂」 | `crates/tabby-mcp-server/src/lib.rs` · `routes+0` |
-| 2 | **端点路径来自 `display_name()`，不是 `git_url`**。`name` 字段写了就用它，没写才回落到 URL 末段 | 同文件 · `url_slug+0` + `crates/tabby-common/src/config.rs` · `display_name+0` |
-| 3 | **`semantic_search` 是否出现取决于 embedding 服务**。没有 embedding 时工具列表只有 3 个，但端点照常工作 | `crates/tabby/src/serve.rs` · `run+0`（`code` 为 `None`） |
+| 2 | **端点路径来自 `display_name()`，不是 `git_url`**。`name` 字段写了就用它，没写才回落到 URL 末段 | `crates/tabby-mcp-server/src/lib.rs` · `url_slug` `+0` + `crates/tabby-common/src/config.rs` · `display_name+0` |
+| 3 | **`semantic_search` 是否出现取决于 embedding 服务**。没有 embedding 时工具列表只有 3 个，但端点照常工作 | `crates/tabby/src/serve.rs` · `main` `+0`（`code` 为 `None`） |
 | 4 | **`read_file` 读的是 HEAD，不是工作区**。用 `git2` 打开仓库、`head().peel_to_commit().tree().get_path()`，未提交改动看不见 | `crates/tabby-mcp-server/src/lib.rs` · `read_file+0` |
-| 5 | **所有响应都有硬预算**，超了会截断并在尾部写明怎么缩小范围，不静默丢数据 | 常量块 + `grep+0` / `search_files+0` |
+| 5 | **所有响应都有硬预算**，超了会截断并在尾部写明怎么缩小范围，不静默丢数据 | 常量块 + `crates/tabby-mcp-server/src/lib.rs` · `SearchHandler.grep` `+0` / `SearchHandler.search_files` `+0` |
 | 6 | **`source_id` 必须与 EE 的 `SchedulerGitJob` 同源**，否则 `semantic_search` 过滤不到任何东西 | 见 §2.5 |
 
 ---
@@ -135,15 +135,15 @@ git_url = "git@github.com:acme/internal-tools.git"
 | 位置 | 职责 |
 |------|------|
 | `crates/tabby-mcp-server/src/lib.rs` · `routes+0` | 读 token、遍历仓库、算 slug、装配 Router |
-| 同文件 · `endpoint+0` | 单个仓库的 MCP Router：`McpAppState` + `streamable_http_routes` + `require_token` |
+| `crates/tabby-mcp-server/src/lib.rs` · `endpoint` `+0` | 单个仓库的 MCP Router：`McpAppState` + `streamable_http_routes` + `require_token` |
 | 同文件 · `require_token+0` | Bearer 校验中间件 |
 | 同文件 · `server_details+0` | `initialize` 返回的 server info 与 instructions |
 | 同文件 · `SearchHandler` + `ServerHandler` impl | `tools/list` 与 `tools/call` 的实现 |
-| 同文件 · `search_files+0` / `grep+0` / `read_file+0` / `semantic_search+0` | 四个工具本体 |
+| 同文件 · `SearchHandler.search_files` `+0` / `SearchHandler.grep` `+0` / `SearchHandler.read_file` `+0` / `SearchHandler.semantic_search` `+0` | 四个工具本体 |
 | 同文件 · `round_robin+0` | 跨仓库结果轮转合并 |
 | 同文件 · `truncate_chars+0` | UTF-8 安全截断 |
-| `crates/tabby/src/serve.rs` · `run+0` | 把 `routes(config, code)` 推进 `routers` |
-| `crates/tabby-common/src/config.rs` · `display_name+0` / `dir+0` / `config_index_to_id+0` | 显示名、落盘目录、索引 id |
+| `crates/tabby/src/serve.rs` · `main` `+0` | 把 `routes(config, code)` 推进 `routers` |
+| `crates/tabby-common/src/config.rs` · `display_name` `+0` / `RepositoryConfig.dir` `+0` / `config_index_to_id` `+0` | 显示名、落盘目录、索引 id |
 
 ### 2.2 装配链路
 

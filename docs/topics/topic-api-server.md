@@ -1,6 +1,6 @@
 # 专题：API 服务（HTTP 接口全貌：REST / GraphQL / MCP / SSE / OpenAPI）
 
-> **代码基准**：`adrian@338a6fb92`（2026-12-17 12:06 核对，工作区干净无未提交改动）。
+> **代码基准**：`adrian@0f096c276`（2026-12-17 12:06 核对，工作区干净无未提交改动）。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff。
 > **范围**：讲清 Tabby 对外暴露的**所有 HTTP 接口**——谁在什么条件下能调用、每个端点收什么发什么、失败看到什么状态码，以及代码里怎么把这些路由装出来（中间件顺序、鉴权、限流、超时、SSE 流式、OpenAPI 文档）。
 > **不覆盖**：MCP 协议内部细节（四个工具的响应预算、`source_id` 对齐）见 [MCP 代码搜索服务](topic-mcp-server.md)；`tabby serve` 整体启动顺序见 [serve 启动流程](topic-serve-startup.md)；一次对话从请求到落库的完整链路见 [对话生命周期](topic-chat-lifecycle.md)；GraphQL 全字段逐条展开见 [05-api-reference](../sourceReader/05-api-reference.md)。
 > **术语**：**REST** = 用 HTTP 方法 + 路径表达操作的接口风格；**GraphQL** = 客户端自己声明要哪些字段的查询语言（Tabby EE 管理面用它）；**MCP** = Model Context Protocol，让 AI 客户端挂载外部工具的协议；**SSE** = Server-Sent Events，服务端单向推流（Chat 用它做打字机效果）；**OpenAPI** = 机器可读的接口说明书（Swagger UI 就是渲染它）；**Bearer token** = `Authorization: Bearer <token>` 这种携带凭证的方式。
@@ -23,15 +23,15 @@
 | 4 | **错误一律空 body + 状态码**：补全失败 400、Chat 失败 500、事件未知 type 400、无 token 401、限流 429 | 各 `routes/*.rs` 返回值类型 |
 | 5 | **`/v1/completions` 未配模型时返回 501，不是 503** | `crates/tabby/src/serve.rs` · `api_router` `+79` |
 | 6 | **`/v1/chat/completions` 未配 chat 模型时返回 501**（OpenAPI 注释里写的 405 是错的） | `crates/tabby/src/serve.rs` · `api_router` `+95` |
-| 7 | **`/v1/completions` 请求体 7 个字段**：`language`/`segments`/`user`/`debug_options`/`temperature`/`seed`/`mode`；**无** `max_tokens`、无 `stop` | `crates/tabby/src/services/completion.rs` · `struct CompletionRequest` `+0` |
+| 7 | **`/v1/completions` 请求体 7 个字段**：`language`/`segments`/`user`/`debug_options`/`temperature`/`seed`/`mode`；**无** `max_tokens`、无 `stop` | `crates/tabby/src/services/completion.rs` · `CompletionRequest` `+0` |
 | 8 | **prompt 模板只认 `{prefix}` 与 `{suffix}` 两个占位符**，`strfmt!` 展开，无 `{language}` | `crates/tabby/src/services/completion/completion_prompt.rs` · `impl PromptBuilder` · `build_prompt` `+5` |
 | 9 | **`/v1/events` 的 `type` 只接受 `view`/`select`/`dismiss`**；`select_kind=line` 走**查询串**不走 body | `crates/tabby/src/routes/events.rs` · `log_event` `+6`、`+17` |
 | 10 | **`/v1beta/models` 只对 HTTP 模型返回非空数组**；本地模型（`Local`）一律返回 `null` | `crates/tabby/src/routes/models.rs` · `impl From` · `from` `+0` |
-| 11 | **入站限流按用户 120 次/分钟**（桶容量 240），`/v1/health` 豁免；**只对识别出用户身份的请求生效** | `ee/tabby-webserver/src/rate_limit.rs` · `Const:USER_REQUEST_LIMIT_PER_MINUTE`；`dispatch_request` `+17` |
+| 11 | **入站限流按用户 120 次/分钟**（桶容量 240），`/v1/health` 豁免；**只对识别出用户身份的请求生效** | `ee/tabby-webserver/src/rate_limit.rs` · `Const:USER_REQUEST_LIMIT_PER_MINUTE`；`ee/tabby-webserver/src/service/mod.rs` · `dispatch_request` `+17` |
 | 12 | **补全请求有服务端超时**（`config.server.completion_timeout`），Chat **没有超时层** | `crates/tabby/src/serve.rs` · `api_router` `+73` |
 | 13 | **Swagger UI 挂在 `/swagger-ui`**，schema 在 `/api-docs/openapi.json`，根路径 `fallback` 302 跳转过去 | `crates/tabby/src/serve.rs` · `main` `+89` |
 | 14 | **EE 会把 GraphQL SDL 与 OSS 的 OpenAPI 合并进同一份文档** | `crates/tabby/src/serve.rs` · `main` `+87` |
-| 15 | **`x-tabby-user` 是内部约定头**，由 EE 中间件写入、路由层读出覆盖 body 里的 `user` 字段 | `crates/tabby-common/src/axum.rs` · `struct MaybeUser` `+0`；`crates/tabby/src/routes/completions.rs` · `completions` `+7` |
+| 15 | **`x-tabby-user` 是内部约定头**，由 EE 中间件写入、路由层读出覆盖 body 里的 `user` 字段 | `crates/tabby-common/src/axum.rs` · `MaybeUser` `+0`；`crates/tabby/src/routes/completions.rs` · `completions` `+7` |
 
 **适用范围**：想接 Tabby 的 IDE 插件作者、写脚本调接口的人、要改接口的开发者、排查「为什么返回 401/400/501」的运维。
 **不做什么**：不教你写 axum（只讲本项目怎么用）；不列举 GraphQL 每个字段（给计数 + 代表性 schema）；不涉及 llama-server 内部 HTTP（见 [llama-server](topic-llama-server.md)）。
@@ -212,11 +212,11 @@ curl -s -X POST http://127.0.0.1:9080/v1/completions \
 | `config.model.completion` 或 `--model` | `crates/tabby/src/serve.rs` · `merge_args` `+0` | 决定 `completion` 是否为 `Some`，进而决定挂真 handler 还是 501 |
 | `config.model.chat` 或 `--chat-model` | 同上 `+8` | 同上，决定 chat 两处路由 |
 | `config.server.completion_timeout` | `crates/tabby/src/serve.rs` · `api_router` `+73` | 默认值来自 `CompletionConfig::default`，单位秒 |
-| `TABBY_MCP_TOKEN` | `tabby-mcp-server` · `routes` `+0` | 没设就返回空 Router |
+| `TABBY_MCP_TOKEN` | `crates/tabby-mcp-server/src/lib.rs` · `routes` `+0` | 没设就返回空 Router |
 | `TABBY_EMBEDDING_ENABLED` | `tabby-common/src/config.rs` · `is_embedding_service_enabled` | 决定 `code: Option<CodeSearch>`，影响 `semantic_search` 与检索增强 |
 | `--features ee` | `Cargo.toml` + `crates/tabby/src/serve.rs` 的 `#[cfg(feature = "ee")]` | 决定是否合并 EE 路由、是否加鉴权层 |
-| `--no-webserver`（EE 隐藏参数） | `crates/tabby/src/serve.rs` · `struct ServeArgs` `+0` | 关掉 EE Web 服务，此时才在 OSS 侧挂 `server_setting` |
-| license 有效性 | `service/mod.rs` · `authorize_request` `+24` | 无效则 auth token 必须是 owner |
+| `--no-webserver`（EE 隐藏参数） | `crates/tabby/src/serve.rs` · `ServeArgs` `+0` | 关掉 EE Web 服务，此时才在 OSS 侧挂 `server_setting` |
+| license 有效性 | `ee/tabby-webserver/src/service/mod.rs` · `authorize_request` `+24` | 无效则 auth token 必须是 owner |
 | `is_demo_mode()` | 同上 `+25` | demo 模式同样强制 owner |
 
 ### 2.3 开发实现图（装配与调用）
@@ -295,7 +295,7 @@ pub async fn completions(
 
 **四个 extractor 的顺序有意义**：`Json` 放最后是因为它消费 body，前面的 `Extension`/`TypedHeader` 只读头。若把 `Json` 放前面会编译不过（body 只能被消费一次）。
 
-`generate` 的分支树（`crates/tabby/src/services/completion.rs` · `impl CompletionService` · `generate` `+0`）：
+`generate` 的分支树（`crates/tabby/src/services/completion.rs` · `CompletionService.generate` `+0`）：
 
 ```mermaid
 flowchart TD
@@ -388,7 +388,7 @@ OSS 版本（`crates/tabby/src/routes/server_setting.rs` · `setting` `+0`）硬
 
 ### 2.8 鉴权与限流的完整判据
 
-`authorize_request`（`service/mod.rs` · `+0`）的逻辑可以压成一张表：
+`authorize_request`（`ee/tabby-webserver/src/service/mod.rs` · `+0`）的逻辑可以压成一张表：
 
 | 路径 | 有 Bearer | token 类型 | 结果 |
 |------|-----------|-----------|------|
@@ -415,7 +415,7 @@ OSS 版本（`crates/tabby/src/routes/server_setting.rs` · `setting` `+0`）硬
 
 **限流的三个容易误解的点**：
 
-1. **只对 `user.is_some()` 生效**（`dispatch_request` `+17`）。OSS 下永远没有 user，所以**OSS 完全不限流**。
+1. **只对 `user.is_some()` 生效**（`ee/tabby-webserver/src/service/mod.rs` · `dispatch_request` `+17`）。OSS 下永远没有 user，所以**OSS 完全不限流**。
 2. 限流器是 `TimedCache` 存的，**60 秒不活跃就被回收**——用户隔一分钟再来，桶会重建（重新从 120 开始）。
 3. 限流 key 是 **user id**，不是 IP，也不是 token 字符串。
 

@@ -1,6 +1,6 @@
 # 专题：模型下载全流程（从 `serve` 的 `load_model` 到 GGUF 落盘）
 
-> **代码基准**：`adrian@ed9e894b6`（`docs:` 重生成提交；`crates/tabby-download`、`crates/tabby` 相对 `7d7bf73` 零 diff，源码行为基准不变）；核实日期：2026-12-17；同日增补 `tabby download` 子命令实测（§1.6、§3.1）。
+> **代码基准**：`adrian@0f096c276`（`docs:` 重生成提交；`crates/tabby-download`、`crates/tabby` 相对 `7d7bf73` 零 diff，源码行为基准不变）；核实日期：2026-12-17；同日增补 `tabby download` 子命令实测（§1.6、§3.1）。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff。
 > **范围**：覆盖 `tabby serve` 启动期自动下载、`tabby download` 子命令、URL 生成、下载/校验/重试、落盘位置、分支与失败。**不覆盖**：模型加载进 llama.cpp（`llama-cpp-server` 如何起进程）、推理请求路径、索引系统。
 > **术语约定**：GGUF = llama.cpp 使用的单文件量化模型权重格式；partition = 大模型被切成若干片（`model-00001-of-00005.gguf` …）；FIM = Fill-in-the-Middle 代码补全。
 
@@ -25,7 +25,7 @@ Tabby 的模型下载解决「**模型权重不在本地时，自动（或手动
 | 2 | URL 通过 **`filter_download_address`** 生成 | 在模型声明的多个候选地址里，挑「包含下载主机」的那个；可被环境变量替换为镜像 |
 | 3 | 落盘目录 = `<TABBY_ROOT>/models/<registry>/<name>/ggml/` | 除非设置了 `TABBY_MODEL_CACHE_ROOT` |
 | 4 | 文件名固定为 `model-00001-of-NNNNN.gguf` 序列 | 片数由 `partition_urls` 长度决定 |
-| 5 | 已存在文件**是否重下**取决于路径与标志 | `serve`/`--prefer-local-file`：全存在即直接复用（连校验都跳过）；CLI `download` 默认会校验，但校验把**裸文件名**交给 `HashChecker`、按**相对 CWD** 打开（`hash.rs:27` + `lib.rs:103`）——CWD 不在 ggml 目录时必然判「不匹配」→ 整目录重下（缺陷 D1，实测见 §1.6） |
+| 5 | 已存在文件**是否重下**取决于路径与标志 | `serve`/`--prefer-local-file`：全存在即直接复用（连校验都跳过）；CLI `download` 默认会校验，但校验把**裸文件名**交给 `HashChecker`、按**相对 CWD** 打开（`crates/aim-downloader/src/hash.rs` · `HashChecker.sha256sum` `+2`` + `crates/tabby-download/src/lib.rs` · `download_model_impl` `+33``）——CWD 不在 ggml 目录时必然判「不匹配」→ 整目录重下（缺陷 D1，实测见 §1.6） |
 | 6 | 断点续传 | 下载目标是 `.tmp` 中间文件，已存在则 `Range` 续传；完成后 rename 成正式名 |
 | 7 | 失败会**重试**（指数退避 + 抖动） | 每个分片最多 3 次尝试，之后 `panic` |
 | 8 | 只下载**本地（Local）**模型 | `Http` 模型（外接 API）不经过此流程 |
@@ -103,7 +103,7 @@ flowchart TD
 | 本地路径是普通文件（非模型 ID） | 不下载，当作已存在本地模型加载（`download_model_if_needed` 的 `metadata` 分支） |
 | 旧版 `ggml/model.gguf`（单文件遗留） | 自动 rename 成 `model-00001-of-00001.gguf`（迁移） |
 | 模型完好但在非 ggml 目录执行 `tabby download` | 缺陷 D1：完整性校验按相对 CWD 打开裸文件名 → 打不开 → 判「校验不匹配」→ `remove_dir_all` 整目录重下（实测：CWD=仓库根时 `Can not open model-00001-of-00001.gguf: No such file or directory` → WARN → 删目录；见 §1.6 实测 2） |
-| `TABBY_ROOT` 目录 chmod 0700 失败 | 启动即 panic，根本走不到下载：``called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied }``（`main.rs:67`，实测沙箱复现） |
+| `TABBY_ROOT` 目录 chmod 0700 失败 | 启动即 panic，根本走不到下载：``called `Result::unwrap()` on an `Err` value: Os { code: 1, kind: PermissionDenied }``（`crates/tabby/src/main.rs` · `main` `+13``，实测沙箱复现） |
 | `--prefer-local-file` 且全部分片已存在 | 直接返回（不校验不下载）；但**分片不全时照走重下流程**（先删目录） |
 
 ### 1.5 一次真实操作示例
@@ -148,13 +148,13 @@ Options:
 
 **执行序列**（`tabby download --model X`，日志为 dev 构建、`tabby=debug` 过滤，含 `文件:行号`）：
 
-1. 启动期：`Config::load`（DEBUG 日志 `config.rs:45: Config file ... not found, apply default configuration`）→ 建 `TABBY_ROOT` 并 `chmod 0700`（`main.rs:62` / `main.rs:67`；chmod 失败即 panic，下载根本不会开始）。
+1. 启动期：`Config::load`（DEBUG 日志 `config.rs:45: Config file ... not found, apply default configuration`）→ 建 `TABBY_ROOT` 并 `chmod 0700`（`crates/tabby/src/main.rs` · `main` `+8`` / `crates/tabby/src/main.rs` · `main` `+13``；chmod 失败即 panic，下载根本不会开始）。
 2. 注册表加载：远端 `models.json`（5s 超时）成功 → **覆写**本地缓存 `<models_dir>/<registry>/models.json`（`registry.rs:69`）；失败 → 回退读本地缓存（`registry.rs:100-103`）。
-3. 存在性检查：逐分片对**全路径** `<models_dir>/<registry>/<name>/ggml/model-XXXXX-of-NNNNN.gguf` 做 `fs::metadata`（`lib.rs:84-92`）。
-4. 全存在 + `--prefer-local-file` → 直接成功返回（`lib.rs:95-97`）。
-5. 全存在 + 默认 → 逐分片 `HashChecker::check`（`lib.rs:103`）算 SHA-256 比对。
-6. 校验不匹配 → WARN「Checksum doesn't match ... re-downloading...」（`lib.rs:115`）→ `remove_dir_all(模型目录)`（NotFound 忽略）→ 重建目录 → 写 `tabby.json` → 逐分片下载（`.tmp` + sha256 + rename，重试 3 次）。
-7. 成功：`INFO tabby::download: crates/tabby/src/download.rs:18: model 'X' is ready`；任何失败：panic（`lib.rs:210` 的 `Failed to fetch model 'X' due to '...'`）。
+3. 存在性检查：逐分片对**全路径** `<models_dir>/<registry>/<name>/ggml/model-XXXXX-of-NNNNN.gguf` 做 `fs::metadata`（`crates/tabby-download/src/lib.rs` · `download_model_impl` `+14`）。
+4. 全存在 + `--prefer-local-file` → 直接成功返回（`crates/tabby-download/src/lib.rs` · `download_model_impl` `+25`）。
+5. 全存在 + 默认 → 逐分片 `HashChecker::check`（`crates/tabby-download/src/lib.rs` · `download_model_impl` `+33``）算 SHA-256 比对。
+6. 校验不匹配 → WARN「Checksum doesn't match ... re-downloading...」（`crates/tabby-download/src/lib.rs` · `download_model_impl` `+45``）→ `remove_dir_all(模型目录)`（NotFound 忽略）→ 重建目录 → 写 `tabby.json` → 逐分片下载（`.tmp` + sha256 + rename，重试 3 次）。
+7. 成功：`INFO tabby::download: crates/tabby/src/download.rs:18: model 'X' is ready`；任何失败：panic（`crates/tabby-download/src/lib.rs` · `download_model` `+14`` 的 `Failed to fetch model 'X' due to '...'`）。
 
 **实测 1（校验通过 → 零下载返回；CWD=该模型 ggml 目录，文件已在本机）**
 
@@ -166,7 +166,7 @@ Options:
 ```
 
 - 1.6GB 单分片 SHA-256 校验耗时 **1m14s**（纯 CPU 单线程）；全程零下载、零写入（权重文件 mtime 不变）。
-- `✅ Checksum OK.` 是 `hash.rs:17` 的 `println!` 直印（无时间戳/级别，绕过 tracing）。
+- `✅ Checksum OK.` 是 `crates/aim-downloader/src/hash.rs` · `HashChecker.sha256sum` `+-8`` 的 `println!` 直印（无时间戳/级别，绕过 tracing）。
 
 **实测 2（缺陷 D1 → 误判重下；同一完好模型，仅 CWD=仓库根，日志节选、已去色）**
 
@@ -180,26 +180,26 @@ Message:  Failed to fetch model 'Qwen2.5-Coder-1.5B' due to 'Operation not permi
 Location: crates/tabby-download/src/lib.rs:210
 ```
 
-- 同一个完好模型，仅换 CWD 就从「1m14s 校验通过」变成「判不匹配 → 删目录重下」。本次删除动作被测试沙箱拦停（panic 于 `lib.rs:210`）；生产环境中 `remove_dir_all` 会**真实删除整个模型目录**并全量重下。
+- 同一个完好模型，仅换 CWD 就从「1m14s 校验通过」变成「判不匹配 → 删目录重下」。本次删除动作被测试沙箱拦停（panic 于 `crates/tabby-download/src/lib.rs` · `download_model` `+14``）；生产环境中 `remove_dir_all` 会**真实删除整个模型目录**并全量重下。
 - 事后复核：本机真实模型目录完好无损（1.6GB 文件、mtime 未变）。
 
 **缺陷 D1（`tabby download` 对已下载模型的不必要重下）**
 
-- 机制：存在性检查用全路径（`lib.rs:84-92`），完整性校验却把**裸文件名**传给 `HashChecker::check`（`lib.rs:103`），而它内部 `fs::File::open(filename)` 原样打开（`hash.rs:27`）→ 相对**当前工作目录**解析。
+- 机制：存在性检查用全路径（`crates/tabby-download/src/lib.rs` · `download_model_impl` `+14`），完整性校验却把**裸文件名**传给 `HashChecker::check`（`crates/tabby-download/src/lib.rs` · `download_model_impl` `+33``），而它内部 `fs::File::open(filename)` 原样打开（`crates/aim-downloader/src/hash.rs` · `HashChecker.sha256sum` `+2``）→ 相对**当前工作目录**解析。
 - 影响：CWD ≠ `<models_dir>/<registry>/<name>/ggml` 时，CLI `download` 对已完好模型必然判「校验失败」→ 整目录删除重下（大模型场景代价高）。
-- `serve` 不受影响：`prefer_local_file=true` 在完整性校验之前短路返回（`lib.rs:95-97`）。
+- `serve` 不受影响：`prefer_local_file=true` 在完整性校验之前短路返回（`crates/tabby-download/src/lib.rs` · `download_model_impl` `+25`）。
 - 规避：`cd` 进模型 ggml 目录再执行；或对已存在模型改用 `--prefer-local-file`。
-- 修法（待办）：`lib.rs:103` 应传 `get_model_store_dir(name).join(partitioned_file_name!(...))` 全路径。
+- 修法（待办）：`crates/tabby-download/src/lib.rs` · `download_model_impl` `+33`` 应传 `get_model_store_dir(name).join(partitioned_file_name!(...))` 全路径。
 
 **失败速查**
 
 | 失败 | 锚点 | 表现 |
 |---|---|---|
-| `TABBY_ROOT` chmod 失败 | `main.rs:67` | 启动即 panic（PermissionDenied），不会开始下载 |
+| `TABBY_ROOT` chmod 失败 | `crates/tabby/src/main.rs` · `main` `+13`` | 启动即 panic（PermissionDenied），不会开始下载 |
 | 注册表远端+本地都失败 | `registry.rs:100-103` | panic「Failed to fetch model organization <registry>」 |
 | 模型 ID 不在注册表 | `registry.rs:172-179` | panic「Invalid `model_id` <registry>/<name>」 |
-| 校验不匹配 → 重下失败 | `lib.rs:210` | panic「Failed to fetch model '<id>' due to '...'」 |
-| 完好模型被误判重下 | `hash.rs:27` + `lib.rs:103` | 缺陷 D1，见上 |
+| 校验不匹配 → 重下失败 | `crates/tabby-download/src/lib.rs` · `download_model` `+14`` | panic「Failed to fetch model '<id>' due to '...'」 |
+| 完好模型被误判重下 | `crates/aim-downloader/src/hash.rs` · `HashChecker.sha256sum` `+2`` + `crates/tabby-download/src/lib.rs` · `download_model_impl` `+33`` | 缺陷 D1，见上 |
 
 ---
 
@@ -236,48 +236,64 @@ Location: crates/tabby-download/src/lib.rs:210
 
 - 远端：`https://raw.githubusercontent.com/<registry>/registry-tabby/main/models.json`（`registry.rs` `load_remote_registry` `+0`）。
 - 本地缓存：`<models_dir>/<registry>/models.json`（`models_json_file` `+0`）。
-- 结构：`Vec<ModelInfo>`；`ModelInfo{ name, prompt_template, chat_template, urls, sha256, partition_urls }`（`registry.rs` `+0`）。
+- 结构：`Vec<ModelInfo>`；`ModelInfo{ name, prompt_template, chat_template, urls, sha256, partition_urls }`（`crates/tabby-common/src/registry.rs` · `ModelInfo` `+0`）。
 
 **依赖**：`reqwest`（HTTP）、`tokio-retry`（重试，workspace 版本 0.3.0）、`sha2`（SHA-256）、`aim-downloader`（vendored 下载器，`crates/aim-downloader`）。
 
 ### 2.3 真实调用链与关键源码锚点
 
-```text
-tabby download --model X [--prefer-local-file]
-  └─ download::main (download.rs +0) ──▶ download_model(model, prefer_local_file, None)
-        （kind=None 跳过类型校验；完成后打 model 'X' is ready；以下链路相同）
+> 调用链三段式：A 主流程图 → B 编号白话讲解（无路径/函数名/行号）→ C 单一锚点表（本节的唯一代码位置出口）。`tabby download` 与 `tabby serve` 两条入口共用同一套下载实现，流程一致，仅前置校验不同。
 
-tabby serve
-  └─ serve::main +3 ──▶ load_model (serve.rs +0)
-        ├─ config.model.completion is Local ──▶ download_model_if_needed(model_id, Completion)
-        ├─ config.model.chat      is Local ──▶ download_model_if_needed(model_id, Chat)
-        └─ is_embedding_service_enabled() && model.embedding is Local
-                                        ──▶ download_model_if_needed(model_id, Embedding)
-              └─ (services/model/mod.rs) download_model_if_needed +0
-                    ├─ fs::metadata(model_id) 为文件? → 是: 本地加载; 否:
-                    └─ download_model(model_id, prefer_local_file=true, Some(kind))
-                          └─ (tabby-download) download_model +0
-                                ├─ parse_model_id (registry.rs +0) → (registry, name)
-                                ├─ ModelRegistry::new(registry) +0
-                                │     ├─ load_remote_registry(registry) +0  ← 远端 models.json
-                                │     └─ 失败→ load_local_registry(registry) +0  ← 本地 models.json
-                                ├─ validate_model_kind(kind, model_info) +0  (kind=None 时跳过)
-                                └─ download_model_impl(registry, name, prefer_local_file) +0
-                                      ├─ registry.get_model_info(name) +0
-                                      ├─ registry.migrate_legacy_model_path(name) +0
-                                      ├─ filter_download_address(model_info) +0   ← URL 生成
-                                      ├─ [存在性检查] get_model_store_dir 逐片 metadata
-                                      ├─ [完整性检查] HashChecker::check 逐片
-                                      ├─ remove_dir_all + create_dir_all + save_model_info
-                                      └─ 逐分片: Retry::spawn(ExponentialBackoff(100ms).map(jitter).take(2),
-                                                                    download_file(...))
-                                            └─ download_file +0
-                                                  ├─ 目标 = <dir>/<filename>; 中间 = <target>.tmp
-                                                  ├─ HTTPSHandler::get(url, tmp, bar, sha256) (https.rs +0)
-                                                  │     ├─ _get: Range 续传 + 写文件 + 进度条
-                                                  │     └─ HashChecker::check(tmp, sha256)
-                                                  └─ fs::rename(tmp, fullpath)
+**A 段 · 主流程图**（谁发起了什么 → 每步做什么 → 分支与结局）：
+
+```mermaid
+flowchart TD
+    A["tabby download --model X [--prefer-local-file]<br/>或 tabby serve（serve 先做模型就绪）"] --> B{"模型 ID 解析成 registry + name？"}
+    B -->|"格式不对（parse_model_id 仍返回切分）"| B1["registry 与 name 由冒号切分"]
+    B --> C["ModelRegistry::new(registry)<br/>加载远端 models.json，失败回落本地"]
+    C --> D{"kind 校验（serve 传入 Completion/Chat/Embedding；download 为 None 跳过）"}
+    D -->|"校验失败"| F1["panic：Model validation has failed（含官网指引）"]
+    D -->|"通过或跳过"| E["download_model_impl"]
+    E --> G{"每个分片本地文件已存在？"}
+    G -->|"全部存在"| H{"prefer_local_file？"}
+    H -->|"是"| I["直接返回（不下载不校验）"]
+    H -->|"否"| J{"逐片 sha256 校验通过？"}
+    J -->|"是"| I
+    J -->|"否"| K["warn 后重下"]
+    G -->|"有缺失"| K
+    K --> L["filter_download_address 生成 URL<br/>None → bail 无可用 URL"]
+    L --> M["清旧目录 + create_dir_all + save_model_info"]
+    M --> N["逐分片：Retry 指数退避（100ms×2 次）<br/>download_file → HTTPSHandler Range 续传 + 进度条<br/>→ HashChecker 校验 → rename .tmp → 正式"]
+    N --> O{"下载成功？"}
+    O -->|"是"| P["模型就绪，打 model 'X' is ready"]
+    O -->|"退避重试 2 次仍失败"| F2["panic：Failed to fetch model 'X' due to ..."]
 ```
+
+**B 段 · 逐步讲解**（图上每行一段；只说干什么 / 为什么这么设计 / 失败看到什么）：
+
+1. **入口分两种**：`tabby download` 直接下载；`tabby serve` 先做模型就绪（本地文件存在则跳过），需要时才调 `download_model`。两条入口最终都走到同一套 `download_model_impl`。
+2. **解析模型 ID**：形如 `registry/name` 的 ID 按冒号切成 registry 前缀与模型名；没有 registry 前缀时用默认 registry。
+3. **加载注册表**：先读远端 `models.json`；失败回落本地 `models.json`。远端拿不到就退化成本地清单，不阻塞下载本身。
+4. **类型校验（仅 serve）**：补全模型必须有 `prompt_template`、对话必须有 `chat_template`、embedding 无要求；`tabby download` 不传类型直接跳过。校验失败直接 panic 并给出模型官网指引。
+5. **存在性检查**：逐分片看 `<store_dir>/<filename>` 是否已存在。全部存在且用户要求「优先本地文件」就立即返回——本地已缓存时绝不重新下载。
+6. **完整性检查**：全部存在但未要求本地优先时，逐片比对 sha256；一致则返回，不一致则打警告并进入重下。
+7. **生成下载地址**：从 `urls`（或分片 `partition_urls`）里挑含下载主机的地址，可选镜像替换；找不到任何地址就 bail「无可用下载 URL」。
+8. **清理与准备**：删除旧模型目录（忽略 Not Found）、重建存储目录、写 `model_info.json`。
+9. **逐分片下载**：每个分片用指数退避重试（100ms 起、最多 2 次）；HTTP 用 Range 续传、写 `.tmp`、显示进度条；完成后校验该片 sha256，再 `rename` 成正式文件名。
+10. **收尾**：全部分片成功即模型就绪；任一退避重试耗尽仍失败则 panic 携带原因。
+
+**C 段 · 步骤 ↔ 源码锚点表**：
+
+| 步骤 | 位置（文件 · 符号 +偏移） | 这一步在代码里是什么 |
+|---|---|---|
+| ① 解析 ID | `crates/tabby-common/src/registry.rs` · `parse_model_id` `+0` | `let (registry, name) = parse_model_id(model_id)`（调用点 `crates/tabby-download/src/lib.rs` · `download_model` `+1`） |
+| ② 建注册表 | `crates/tabby-common/src/registry.rs` · `impl ModelRegistry` · `new` `+0` | `ModelRegistry::new(registry).await` |
+| ③ 加载远端 | `crates/tabby-common/src/registry.rs` · `load_remote_registry` `+0` | 读远端 `models.json`；失败 → `load_local_registry` `+0` |
+| ④ 类型校验 | `crates/tabby-download/src/lib.rs` · `validate_model_kind` `+0` | Completion 缺 prompt / Chat 缺 chat_template → `anyhow!` 并 `context(...).unwrap()` panic |
+| ⑤ 下载主体 | `crates/tabby-download/src/lib.rs` · `download_model_impl` `+0` | 存在性检查 `+15~+22`、sha256 检查 `+28~+39`、URL 生成 `+5`、清旧目录 `+45`、逐片下载 `+52~+67` |
+| ⑥ 生成地址 | `crates/tabby-download/src/lib.rs` · `filter_download_address` `+0` | 见 §2.4；`None` 分支在 `download_model_impl` `+47` bail |
+| ⑦ 分片下载 | `crates/tabby-download/src/lib.rs` · `download_file` `+0` | 目标 `<dir>/<filename>`、中间 `<target>.tmp`；`HTTPSHandler::get`（Range 续传 + 进度条 + 逐片校验），完成 `fs::rename` |
+| ⑧ 入口转发 | `crates/tabby-download/src/lib.rs` · `download_model` `+0` | `tabby download` 的 `download::main` 与 `serve` 的 `load_model`/`download_model_if_needed` 都汇聚到这里 |
 
 ### 2.4 URL 如何生成（`filter_download_address`）
 
@@ -323,11 +339,11 @@ tabby serve
 
 其中：
 
-- `models_dir()`（`path.rs` `+0`）：`TABBY_MODEL_CACHE_ROOT` 若设置→用它；否则 `tabby_root().join("models")`。
-- `tabby_root()`（`path.rs` `+0`）：`TABBY_ROOT` 若设置→用它；否则 `~/.tabby`。
-- `get_model_store_dir`（`registry.rs` `+0`）= `get_model_dir(name).join("ggml")`。
-- 文件名由宏 `partitioned_file_name!(index, total)`（`tabby-download` `+0`）生成：`format!("model-{:05}-of-{:05}.gguf", index+1, total)`。
-- `get_model_entry_path`（`registry.rs` `+0`）：找 `model-00001-of-` 前缀的文件作为入口（llama.cpp 加载时用）。
+- `models_dir()`（`crates/tabby-common/src/path.rs` · `models_dir` `+0`）：`TABBY_MODEL_CACHE_ROOT` 若设置→用它；否则 `tabby_root().join("models")`。
+- `tabby_root()`（`crates/tabby-common/src/path.rs` · `tabby_root` `+0`）：`TABBY_ROOT` 若设置→用它；否则 `~/.tabby`。
+- `get_model_store_dir`（`crates/tabby-common/src/registry.rs` · `ModelRegistry.get_model_store_dir` `+0`）= `get_model_dir(name).join("ggml")`。
+- 文件名由宏 `partitioned_file_name!(index, total)`（`crates/tabby-download/src/lib.rs` · `partitioned_file_name` `+0`）生成：`format!("model-{:05}-of-{:05}.gguf", index+1, total)`。
+- `get_model_entry_path`（`crates/tabby-common/src/registry.rs` · `ModelRegistry.get_model_entry_path` `+0`）：找 `model-00001-of-` 前缀的文件作为入口（llama.cpp 加载时用）。
 
 **本机实测落盘位置**（`TABBY_ROOT=~/data/tabby/data`，`TABBY_MODEL_CACHE_ROOT` 未设）：
 
@@ -350,16 +366,16 @@ tabby serve
 
 **续传（`aim-downloader`）**：
 
-- `io::get_output`（`io.rs` `+0`）：目标 `.tmp` 已存在 → 以 append 打开并返回已有大小（`transferred = file_size`）；否则新建。
-- `_get`（`https.rs` `+0`）带 `Range: bytes=<transferred>-` 请求头；响应流式写入；进度条用 `WrappedBar`。
-- 鉴权：仅当 URL 解析出的密码不是 `anonymous` 时才加 `basic_auth`（`https.rs` `+16` 附近）。
+- `io::get_output`（`crates/aim-downloader/src/io.rs` · `get_output` `+0`）：目标 `.tmp` 已存在 → 以 append 打开并返回已有大小（`transferred = file_size`）；否则新建。
+- `HTTPSHandler::_get`（`crates/aim-downloader/src/https.rs` · `HTTPSHandler._get` `+0`）带 `Range: bytes=<transferred>-` 请求头；响应流式写入；进度条用 `WrappedBar`。
+- 鉴权：仅当 URL 解析出的密码不是 `anonymous` 时才加 `basic_auth`（`HTTPSHandler._get` `+16` 附近）。
 
-**校验（`HashChecker`，`hash.rs` `+0`）**：
+**校验（`HashChecker`，`crates/aim-downloader/src/hash.rs` · `HashChecker` `+0`）**：
 
 - `check(filename, expected_hash)`：`expected_hash` 非空时算 SHA-256 并比对；不匹配返回 `ValidateError::Sha256Mismatch`。
 - 在 `HTTPSHandler::get` 里 `_get` 成功后调用；`download_model_impl` 的完整性检查也复用它。
-- `filename` 被 `fs::File::open` **原样使用**（`hash.rs:27`，相对 CWD 解析）。`HTTPSHandler::get` 传的是 `.tmp` 全路径没问题；`download_model_impl` 却传**裸文件名**（`lib.rs:103`）→ 只有 CWD 恰为该模型 ggml 目录时才校得到（缺陷 D1，实测见 §1.6）。
-- 提示语用 `println!` 直印（`Can not open ...` / `✅ Checksum OK.` / `❌ Checksum verification failed ...`，`hash.rs:17/19/28`），无时间戳与日志级别，不走 tracing。
+- `filename` 被 `fs::File::open` **原样使用**（`crates/aim-downloader/src/hash.rs` · `HashChecker.sha256sum` `+2``，相对 CWD 解析）。`HTTPSHandler::get` 传的是 `.tmp` 全路径没问题；`download_model_impl` 却传**裸文件名**（`crates/tabby-download/src/lib.rs` · `download_model_impl` `+33``）→ 只有 CWD 恰为该模型 ggml 目录时才校得到（缺陷 D1，实测见 §1.6）。
+- 提示语用 `println!` 直印（`Can not open ...` / `✅ Checksum OK.` / `❌ Checksum verification failed ...`，`crates/aim-downloader/src/hash.rs` · `HashChecker.sha256sum` `+-8`/19/28`），无时间戳与日志级别，不走 tracing。
 
 **重试（`download_model_impl`，`tabby-download` `+0`）**：
 
@@ -379,9 +395,9 @@ tabby serve
 1. `get_model_info(name)`：不在注册表 → panic（提示去 registry-tabby 查）。
 2. `migrate_legacy_model_path(name)`：旧 `ggml/model.gguf` 存在 → rename 成 `model-00001-of-00001.gguf`。
 3. 算 URL 列表。
-4. 逐片对**全路径** `get_model_store_dir/ggml/model-XXXXX-of-NNNNN.gguf` 做 `fs::metadata`（`lib.rs:84-92`）。
-5. **全存在 && `prefer_local_file`** → 直接 `return Ok(())`（最快路径，不校验；`lib.rs:95-97`）。
-6. **全存在 && !prefer_local_file** → 逐片 `HashChecker::check`（`lib.rs:103`，传裸文件名、相对 CWD 打开——缺陷 D1）；全匹配（仅当 CWD=ggml 目录）→ 返回；任一不匹配 → warn「re-downloading」（`lib.rs:115`）。
+4. 逐片对**全路径** `get_model_store_dir/ggml/model-XXXXX-of-NNNNN.gguf` 做 `fs::metadata`（`crates/tabby-download/src/lib.rs` · `download_model_impl` `+14`）。
+5. **全存在 && `prefer_local_file`** → 直接 `return Ok(())`（最快路径，不校验；`crates/tabby-download/src/lib.rs` · `download_model_impl` `+25`）。
+6. **全存在 && !prefer_local_file** → 逐片 `HashChecker::check`（`crates/tabby-download/src/lib.rs` · `download_model_impl` `+33``，传裸文件名、相对 CWD 打开——缺陷 D1）；全匹配（仅当 CWD=ggml 目录）→ 返回；任一不匹配 → warn「re-downloading」（`crates/tabby-download/src/lib.rs` · `download_model_impl` `+45``）。
 7. 任一 `url.0` 为 `None` → `bail!("No download URLs available for <registry>/<name>")`。
 8. `remove_dir_all(get_model_dir)`（NotFound 忽略）→ `create_dir_all(get_model_store_dir)` → `save_model_info(name)`。
 9. 逐分片下载（带重试）。
@@ -443,8 +459,8 @@ flowchart TD
 | 类型校验失败 | 模型缺模板 | `validate_model_kind +0` | panic，提示选合适模型 |
 | `No download URLs available` | 主机不匹配 | `download_model_impl +0` | bail → panic |
 | 下载 HTTP 错误 | 404/5xx | `download_file +0` | 重试 3 次后 panic |
-| SHA-256 不匹配 | 下载损坏，或缺陷 D1（CWD≠ggml 目录时裸文件名打不开） | `HashChecker::check +0`（`hash.rs:27` + `lib.rs:103`） | 重试；已存在时触发整目录重下（见 §1.6） |
-| `TABBY_ROOT` chmod 失败 | 启动期权限异常 | `main.rs:67` | panic `Os { code: 1, kind: PermissionDenied }`（实测沙箱复现） |
+| SHA-256 不匹配 | 下载损坏，或缺陷 D1（CWD≠ggml 目录时裸文件名打不开） | `HashChecker::check +0`（`crates/aim-downloader/src/hash.rs` · `HashChecker.sha256sum` `+2`` + `crates/tabby-download/src/lib.rs` · `download_model_impl` `+33``） | 重试；已存在时触发整目录重下（见 §1.6） |
+| `TABBY_ROOT` chmod 失败 | 启动期权限异常 | `crates/tabby/src/main.rs` · `main` `+13`` | panic `Os { code: 1, kind: PermissionDenied }`（实测沙箱复现） |
 
 ---
 
@@ -464,15 +480,15 @@ flowchart TD
 | 本机三个模型的真实 URL/sha256 | 生产实测（只读） | `~/data/tabby/data/models/TabbyML/models.json` 与各 `tabby.json` |
 | `tabby download --help` 输出 | 生产实测 | §1.6 原文（`--model` 必填 + `--prefer-local-file`） |
 | 校验通过分支（已存在模型零下载返回） | 生产实测 | CWD=ggml 目录：`✅ Checksum OK.` → `model 'Qwen2.5-Coder-1.5B' is ready`（`download.rs:18`）；1.6GB 单片 sha256 耗时 1m14s；零写入（mtime 未变） |
-| 校验失败 → 重下分支 | 生产实测（沙箱拦停于 remove_dir_all） | CWD=仓库根：`Can not open ... os error 2` → WARN `lib.rs:115` → panic `lib.rs:210`；事后复核真实模型目录完好 |
-| 启动期 chmod panic 路径 | 生产实测（沙箱复现） | `main.rs:67` `PermissionDenied` panic，下载不会开始 |
+| 校验失败 → 重下分支 | 生产实测（沙箱拦停于 remove_dir_all） | CWD=仓库根：`Can not open ... os error 2` → WARN `crates/tabby-download/src/lib.rs` · `download_model_impl` `+45`` → panic `crates/tabby-download/src/lib.rs` · `download_model` `+14``；事后复核真实模型目录完好 |
+| 启动期 chmod panic 路径 | 生产实测（沙箱复现） | `crates/tabby/src/main.rs` · `main` `+13`` `PermissionDenied` panic，下载不会开始 |
 | 注册表缓存覆写/回退 | 代码回核 | 远端成功覆写本地 `models.json`（`registry.rs:69`）；失败回退读本地（`registry.rs:100-103`）；实测缓存 md5 前后一致 |
 | 真实全量重下（删目录后完整 HTTP 下载） | 未实测 | 重下分支已实测推进到 `remove_dir_all`（沙箱拦停）；真实 HTTP 下载行为（进度条/续传/重试）仍 `[待运行验证]` |
 
 ### 3.2 已知缺口和待验证事项
 
 - 真实全量重下（清空某模型目录再 `tabby download`）的完整 HTTP 行为与进度条输出 —— `[待运行验证]`（重下分支的触发与删目录动作已实测，见 §1.6 实测 2；被沙箱拦停于 `remove_dir_all`）。
-- **缺陷 D1 待修**：`tabby-download/src/lib.rs:103` 应把 `partitioned_file_name!` 拼上 `get_model_store_dir(name)` 全路径再传 `HashChecker`（现状：相对 CWD 解析，CWD≠ggml 目录时完好模型被整目录重下，实测见 §1.6）。
+- **缺陷 D1 待修**：`crates/tabby-download/src/lib.rs` · `download_model_impl` `+33` 应把 `partitioned_file_name!` 拼上 `get_model_store_dir(name)` 全路径再传 `HashChecker`（现状：相对 CWD 解析，CWD≠ggml 目录时完好模型被整目录重下，实测见 §1.6）。
 - 镜像替换（`TABBY_HUGGINGFACE_HOST_OVERRIDE`）在真实网络下的可用性未实测 —— `[待运行验证]`。
 - `TABBY_MODEL_CACHE_ROOT` 路径分支本机未设置，未实测 —— `[待运行验证]`。
 - 分片模型（>1 个 `model-0000X-of-N` 文件）的下载在现有三个模型上都不存在（均为 1 片），分片路径依赖单测，未走真实大模型 —— `[待运行验证]`。
@@ -485,7 +501,7 @@ flowchart TD
 - 改文件名宏/入口前缀 → 同步 `GGML_MODEL_PARTITIONED_PREFIX`、`get_model_entry_path`、llama-cpp-server 的加载路径。
 - 改 `ModelInfo` 字段 → 同步 `models.json` 消费方与 `tabby.json` 序列化。
 - 改 `save_model_info` 位置/内容 → 同步文档与 `get_model_entry_path`。
-- 改 `HashChecker::check`/`sha256sum` → 注意 `tabby-download/src/lib.rs:103` 的裸文件名传参（缺陷 D1 根源，修复时一并同步 §1.6/§3.2）。
+- 改 `HashChecker::check`/`sha256sum` → 注意 `crates/tabby-download/src/lib.rs` · `download_model_impl` `+33` 的裸文件名传参（缺陷 D1 根源，修复时一并同步 §1.6/§3.2）。
 - 改 `DownloadArgs` 字段或 `--help` 文案 → 同步 §1.6 的 CLI 原文与参数表。
 
 **源码索引（`文件:函数:行号`，供复核跳转）**
