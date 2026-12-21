@@ -163,13 +163,13 @@ curl -H "Authorization: Bearer $TABBY_MCP_TOKEN" http://localhost:8080/mcp/all/s
 
 ```mermaid
 flowchart TD
-    A[IDE 扩展\nVS Code / IntelliJ / Vim] -->|HTTP /v1/health| B[tabby-agent\n客户端进程]
-    B -->|GET /v1/health<br>405 回退 POST| C[tabby serve\nHTTP API]
-    C --> D[HealthState\nmodel / chat_model / device\n无 state 字段]
+    A[IDE 扩展<br/>VS Code / IntelliJ / Vim] -->|HTTP /v1/health| B[tabby-agent<br/>客户端进程]
+    B -->|GET /v1/health<br/>405 回退 POST| C[tabby serve<br/>HTTP API]
+    C --> D[HealthState<br/>model / chat_model / device<br/>无 state 字段]
     B -->|200 → updateStatus ready| E[状态栏显示连接]
-    C -->|嵌入开关 on| F[代码索引\nTantivy + 嵌入模型]
-    C -->|读| G[(SQLite WAL\nTABBY_ROOT/ee/db.sqlite)]
-    C -->|TABBY_MCP_TOKEN 有值| H[/mcp/* 语义搜索\nBearer 鉴权]
+    C -->|嵌入开关 on| F[代码索引<br/>Tantivy + 嵌入模型]
+    C -->|读| G[(SQLite WAL<br/>TABBY_ROOT/ee/db.sqlite)]
+    C -->|TABBY_MCP_TOKEN 有值| H["/mcp/* 语义搜索<br/>Bearer 鉴权"]
 ```
 
 ---

@@ -83,7 +83,7 @@ cargo run -p tabby-index-cli -- bench -q queries.txt -r 3
 
 ```mermaid
 flowchart TD
-    A[配置 [[repositories]] / Admin 配置仓库] --> B{定时调度 - tabby scheduler}
+    A["配置 [[repositories]] / Admin 配置仓库"] --> B{定时调度 - tabby scheduler}
     B -- hourly --> C[SchedulerGitJob::cron]
     B -- hourly --> D[SyncPageIndexJob::cron]
     B -- */10s --> E[SyncIngestionIndexJob::cron]

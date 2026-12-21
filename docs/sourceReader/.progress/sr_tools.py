@@ -21,59 +21,75 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from go_anchor import build, resolve, fmt_off, _lines  # noqa: E402
+import lang_anchors  # noqa: E402
 
 
-# ---------- const/var block member augmentation ----------
-
-_BLOCK_RE = re.compile(r'^(?:const|var)\s*\(')
-# Block member: first identifier on the line (may be followed by a type,
-# `= value`, or nothing) — `Foo featuregate.Feature = "x"` and `Foo = 1` both.
-_MEMBER_RE = re.compile(r'^\s*([A-Za-z_][A-Za-z0-9_]*)\b')
-
-
-_SH_FUNC_RE = re.compile(r'^(?:function\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*\(\)\s*\{|^\s*function\s+([A-Za-z_][A-Za-z0-9_-]*)\b')
-
+# ---------- multi-language anchor / span support ----------
+# lang_anchors is authoritative for building the anchor table (Go, TypeScript,
+# Rust, Java, Kotlin, shell) and for owner-aware symbol resolution. It also owns
+# the brace-pair span computation that body_end historically hand-rolled for Go
+# only; the historical Go body_end stays for the Go regression selftest but the
+# runtime path uses the shared brace machine so TS/Rust/Java/Kotlin get the same
+# correctness.
 
 def build2(path):
-    """go_anchor.build plus const/var block members & shell script functions."""
-    if path.endswith('.sh'):
-        anchors = []
-        for idx, line in enumerate(_lines(path), 1):
-            m = _SH_FUNC_RE.match(line)
-            if m:
-                name = m.group(1) or m.group(2)
-                anchors.append((name, idx, 'func'))
-        return anchors
+    """Multi-language anchor table (symbol, defline, kind) — 3-tuple form."""
+    return lang_anchors.build2(path)
 
-    anchors = list(build(path))
-    have = {(s, k) for s, _, k in anchors}
-    lines = _lines(path)
-    n = len(lines)
-    i = 0
-    while i < n:
-        if _BLOCK_RE.match(lines[i]):
-            kind = 'const' if lines[i].lstrip().startswith('const') else 'var'
-            i += 1
-            while i < n and not lines[i].lstrip().startswith(')'):
-                ln = lines[i]
-                code = ln.split('//')[0]
-                m = _MEMBER_RE.match(code)
-                if m:
-                    name = m.group(1)
-                    if name not in ('if', 'for', 'return', 'switch') and (name, kind) not in have:
-                        anchors.append((name, i + 1, kind))
-                        have.add((name, kind))
-                i += 1
-        i += 1
-    return anchors
 
+def find_symbol(anchors, sym):
+    """Owner-aware symbol lookup over a 3-tuple anchor table.
+
+    ``Owner.member`` resolves inside the owning type's span; unlike the old
+    ``s.split('.')[-1] == base`` scan this cannot be satisfied by a same-named
+    member of a different type earlier in the file.
+    """
+    if sym.startswith('__kv:'):
+        _, kind, name = sym.split(':')
+        for s, dl, k in anchors:
+            if s == name and k == kind:
+                return dl, k
+        return None
+    exact = [(dl, k) for s, dl, k in anchors if s == sym]
+    if exact:
+        # a real declaration wins over the `impl Owner` pseudo-symbol registered
+        # for the same name (both carry the bare type name)
+        for dl, k in exact:
+            if k != 'impl':
+                return dl, k
+        return exact[0]
+    if '.' in sym:
+        owner, member = sym.split('.', 1)
+        # find the owner's defline (top-level type/impl or member of it)
+        odl = None
+        for s, dl, k in anchors:
+            if s == owner:
+                odl = dl
+                break
+        if odl is not None:
+            for s, dl, k in anchors:
+                if s == f"{owner}.{member}":
+                    return dl, k
+            for s, dl, k in anchors:
+                if s.split('.')[-1] == member and s != owner:
+                    return dl, k
+        # `impl <trait>` names the trait, not the concrete type the index stores
+        # (`impl EventLogger` · `write` vs `DbEventLogger.write`): accept a unique
+        # member of that name within this file only.
+        hits = [(dl, k) for s, dl, k in anchors if s.split('.')[-1] == member]
+        return hits[0] if len(hits) == 1 else None
+    base = sym.split('.')[-1]
+    hits = [(dl, k) for s, dl, k in anchors if s.split('.')[-1] == base]
+    if len(hits) == 1:
+        return hits[0]
+    return None
 
 
 REPO = subprocess.run(['git', 'rev-parse', '--show-toplevel'],
                       capture_output=True, text=True).stdout.strip()
 
 # tsx must precede ts in the alternation (hard constraint)
-EXTS = r'(?:go|tsx|ts|rs|java|kt|sh)'
+EXTS = r'(?:go|tsx|ts|js|mjs|cjs|rs|java|kt|sh|py)'
 # `.go:NNN`. The path prefix is part of the match so full-path refs resolve;
 # go_convert's `(?<![\w/.])` lookbehind blocked the `/` inside full paths.
 GO_LINE_RE = re.compile(
@@ -90,6 +106,12 @@ SYM_BARE_IN_RE = re.compile(
 )
 # form 2b: `SYM` `+N`  (offset in an adjacent backtick, no `·path`)
 SYM_BARE_ADJ_RE = re.compile(r'`([A-Za-z_][A-Za-z0-9_.]*)`\s*`([+-]\d+)`')
+# form 1b: `path.ext` · `impl Owner` · `SYM` `+N`  (owner shown explicitly)
+SYM_IMPL_RE = re.compile(
+    r'`([^`]+?\.' + EXTS + r')`\s*·\s*`(?:impl|struct|enum|trait|type|class)\s+'
+    r'(?:[\w:<>, ]+?\s+for\s+)?([A-Za-z_][A-Za-z0-9_]*)`\s*·\s*'
+    r'`([A-Za-z_][A-Za-z0-9_.]*)`\s*`([+-]\d+)`'
+)
 ANY_PATH_IN_BT = re.compile(r'`([^`]+?\.' + EXTS + r')`')
 # form 3: `path.go 函数：SYM 偏移：+N`  (prose-keyword notation)
 PROSE_RE = re.compile(
@@ -116,9 +138,28 @@ PROD_EXCL_DIR = ('/test/', '/tests/', '/scripts/', '/hack/')
 # ---------- path / index helpers ----------
 
 def go_paths():
-    out = subprocess.run(['git', 'ls-files', '*.go'], capture_output=True,
-                         text=True, cwd=REPO).stdout.split('\n')
-    return [p for p in out if p.endswith('.go')]
+    """All indexed-language files tracked by git (Go, TS/TSX, Rust, Java, Kotlin, shell).
+
+    ``name_index`` / ``locate`` / ``verify`` / ``convert`` all build on this, so a
+    bare ``SYM+N`` now resolves across every indexed language, not Go only.
+    """
+    globs = ['*.go', '*.ts', '*.tsx', '*.mts', '*.cts', '*.js', '*.mjs',
+             '*.cjs', '*.rs', '*.java', '*.kt', '*.kts', '*.sh', '*.py']
+    seen = set()
+    out = []
+    for g in globs:
+        res = subprocess.run(['git', 'ls-files', g], capture_output=True,
+                             text=True, cwd=REPO).stdout.split('\n')
+        for p in res:
+            if p.endswith('.go') or p.endswith('.ts') or p.endswith('.tsx') \
+                    or p.endswith('.mts') or p.endswith('.cts') or p.endswith('.js') \
+                    or p.endswith('.mjs') or p.endswith('.cjs') or p.endswith('.rs') \
+                    or p.endswith('.java') or p.endswith('.kt') or p.endswith('.kts') \
+                    or p.endswith('.sh') or p.endswith('.py'):
+                if p not in seen:
+                    seen.add(p)
+                    out.append(p)
+    return out
 
 
 def basename_index(paths, drop_vendor=True):
@@ -198,13 +239,21 @@ def resolve_fullpath(ref_path, doc_dir):
 
 def norm_sym(s):
     s = s.strip()
-    # prose notation often prefixes the keyword (`func NewX`, `type Foo`)
-    s = re.sub(r'^(?:func|type|var|const)\s+', '', s)
+    # prose notation often prefixes the keyword (`func NewX`, `type Foo`,
+    # `struct Cli`, `enum Commands`, `trait ChatCompletionStream`, `fn main`)
+    s = re.sub(r'^(?:func|type|var|const|fn|struct|enum|trait|union|static|mod|pub|macro)\s+', '', s)
+    # Rust associated-function notation `Type::method` == `Type.method`
+    s = s.replace('::', '.')
     # generic type parameters carry no meaning for anchor lookup:
     # `(*delayingType[T]).AddAfter` and `TypedDelayingInterface[T]+0` must
     # normalize to the same anchors go_anchor.py records (`delayingType.AddAfter`,
     # `TypedDelayingInterface`).
     s = re.sub(r'\[[^\]]*\]', '', s)
+    s = re.sub(r'<[^<>]*>', '', s)
+    # `impl Trait for Type` and `impl Type` both index under the *type* name
+    m = re.match(r'^impl\s+(?:[\w:<>, ]+\s+for\s+)?([A-Za-z_]\w*)', s)
+    if m:
+        s = re.sub(r'^impl\s+(?:[\w:<>, ]+\s+for\s+)?', '', s)
     m = re.match(r'^\(\*?([A-Za-z_]\w*)\)\.([A-Za-z_]\w*)$', s)
     if m:
         return m.group(1) + '.' + m.group(2)
@@ -219,104 +268,20 @@ def norm_sym(s):
     return s
 
 
-def find_symbol(anchors, sym):
-    """Return (defline, kind) for a normalized symbol name, or None."""
-    if sym.startswith('__kv:'):
-        _, kind, name = sym.split(':')
-        for s, dl, k in anchors:
-            if s == name and k == kind:
-                return dl, k
-        return None
-    for s, dl, k in anchors:
-        if s == sym:
-            return dl, k
-    base = sym.split('.')[-1]
-    hits = [(dl, k) for s, dl, k in anchors if s.split('.')[-1] == base]
-    if len(hits) == 1:
-        return hits[0]
-    return None
-
-
 # ---------- Go brace balancing ----------
 
 def body_end(path, defline, max_lines=6000):
-    """Best-effort brace balance from the signature line to its closing `}`.
+    """Closing line of the block opened by the declaration at ``defline``.
 
-    Braces inside strings / runes / raw strings / comments are skipped, else
-    `}` inside a string literal would close the body early.
+    Delegates to the shared brace machine in lang_anchors so Go, TypeScript,
+    Rust, Java and Kotlin all compute spans the same way. The historical
+    string/comment state machine is superseded; the regression selftest below
+    still exercises this entry point, which now resolves through the same
+    scanner the anchor builder uses.
     """
-    lines = _lines(path)
-    text = '\n'.join(lines[defline - 1:defline - 1 + max_lines])
-    depth = 0
-    started = False
-    line = 1
-    i = 0
-    n = len(text)
-    st = 0  # 0 normal, 1 str, 2 raw, 3 rune, 4 block comment
-    while i < n:
-        c = text[i]
-        if c == '\n':
-            line += 1
-            i += 1
-            continue
-        nx = text[i + 1] if i + 1 < n else ''
-        if st == 0:
-            if c == '/' and nx == '/':
-                while i < n and text[i] != '\n':
-                    i += 1
-                continue
-            if c == '/' and nx == '*':
-                st = 4
-                i += 2
-                continue
-            if c == '"':
-                st = 1
-            elif c == '`':
-                st = 2
-            elif c == "'":
-                st = 3
-            elif c == '{':
-                # Empty composite literal in signatures (`struct{}`, `interface{}`)
-                # is a type, not the body opener — skip the pair so depth stays 0.
-                rest = text[i + 1:i + 3]
-                if rest[:1] == '}':
-                    i += 2
-                    continue
-                depth += 1
-                started = True
-            elif c == '}':
-                if started:
-                    depth -= 1
-                    if depth == 0:
-                        return defline - 1 + line
-            i += 1
-        elif st == 1:
-            # Inside a double-quoted string only an unescaped `"` exits; `'` and
-            # `` ` `` are literal (e.g. "don't", '%v') and must not switch state.
-            if c == '\\':
-                i += 2
-                continue
-            if c == '"':
-                st = 0
-            i += 1
-        elif st == 2:
-            if c == '`':
-                st = 0
-            i += 1
-        elif st == 3:
-            if c == '\\':
-                i += 2
-                continue
-            if c == "'":
-                st = 0
-            i += 1
-        elif st == 4:
-            if c == '*' and nx == '/':
-                st = 0
-                i += 2
-                continue
-            i += 1
-    return defline if not started else None
+    lang = lang_anchors.lang_of(path) or 'go'
+    pairs = _pairs_for(path)
+    return lang_anchors.body_end(pairs, defline)
 
 
 # ---------- global symbol-name index (bare `SYM+N` and locate) ----------
@@ -343,9 +308,30 @@ def name_index():
     return idx
 
 
+_PAIRS_CACHE = {}
+
+
+def _pairs_for(full):
+    """Brace-pair table for a file, computed once and reused across checks."""
+    p = _PAIRS_CACHE.get(full)
+    if p is None:
+        p = lang_anchors.brace_pairs(
+            lang_anchors._lines(full), lang_anchors.lang_of(full) or 'go')
+        _PAIRS_CACHE[full] = p
+    return p
+
+
 def in_body(full, defline, target):
-    be = body_end(full, defline)
-    return be is not None and defline <= target <= be, be
+    """Whether ``target`` falls in the block owned by the declaration at ``defline``.
+
+    Uses lang_anchors so the span is computed the same way for every indexed
+    language: brace pairing for Go / TypeScript / JavaScript / Rust / Java /
+    Kotlin / shell, indentation for Python. An unknown span (0) relaxes the
+    check rather than inventing a boundary.
+    """
+    be = lang_anchors.span_end_for(full, defline) or lang_anchors.body_end(
+        _pairs_for(full), defline)
+    return lang_anchors.in_span(defline, be, target)
 
 
 # ---------- offset ----------
@@ -450,6 +436,16 @@ def verify_doc(doc, bidx, cache):
 
     def check_symbol(ln_no, label, symraw, off, rel):
         nsym = norm_sym(symraw)
+        if nsym.startswith('__kv:'):
+            # `Const:NAME` / `Var:NAME` is the kv-literal notation; brace-language
+            # items are indexed under their bare name, so retry that form.
+            plain = nsym.split(':')[-1]
+            if rel:
+                _a = anchors_for(rel)
+                if _a is not None and find_symbol(_a, nsym) is None:
+                    nsym = plain
+            elif not name_index().get(nsym):
+                nsym = plain
         if rel:
             a = anchors_for(rel)
             if a is None:
@@ -546,6 +542,16 @@ def verify_doc(doc, bidx, cache):
             check_sigline(ln_no, m.group(0), m.group(1), int(m.group(2) or 0),
                           int(m.group(3)), nearest_path(line, m.start()),
                           has_negation_ctx)
+
+        for m in SYM_IMPL_RE.finditer(line):
+            consumed.append(m.span())
+            rpath, owner, symraw, off = m.group(1), m.group(2), m.group(3), int(m.group(4))
+            rel, err = rel_of(rpath)
+            if rel is None:
+                st = 'ambig' if err.startswith('AMBIGUOUS') else 'dead'
+                add(ln_no, 'sym', m.group(0), 'explanatory' if has_negation_ctx else st, err)
+                continue
+            check_symbol(ln_no, m.group(0), f"{owner}.{symraw}", off, rel)
 
         for m in SYM_FULL_RE.finditer(line):
             consumed.append(m.span())
@@ -707,8 +713,11 @@ def cmd_locate(args):
 # ---------- convert ----------
 
 def doc_domain_paths(doc):
+    """Indexed-language file paths named in a document (for basename disambiguation)."""
     text = open(doc, encoding='utf-8').read()
-    return set(re.findall(r'(?<![A-Za-z0-9_./-])((?:[A-Za-z0-9_.-]+/)*[A-Za-z_][A-Za-z0-9_]*\.go)', text))
+    exts = r'(?:go|tsx|ts|mts|cts|js|mjs|cjs|rs|java|kt|kts|sh|py)'
+    return set(re.findall(r'(?<![A-Za-z0-9_./-])((?:[A-Za-z0-9_.-]+/)*[A-Za-z_][A-Za-z0-9_]*\.'
+                          + exts + r')', text))
 
 
 def cmd_convert(args):
@@ -855,6 +864,112 @@ SELFTEST_CASES = [
     ], 5),
 ]
 
+# (extension, source, [(defline, target, want_in_span), ...]) — the runtime
+# brace machine must agree on every indexed language, and in particular must
+# NOT be fooled by braces inside strings/raw strings/template literals.
+LANG_BODY_CASES = [
+    (".ts", """\
+export class JobRegistry {
+  register(id: string): void {
+    this.jobs.set(id)
+  }
+}
+
+export function drain(s: string = "a {b} c") {
+  const tpl = `body { color: red }`
+  return s + tpl
+}
+""", [
+        (2, 3, True),    # register body
+        (2, 5, False),   # past register's closing brace
+        (7, 8, True),    # drain body (string has braces)
+        (7, 12, False),  # past drain's closing brace
+    ]),
+    ('.rs', """\
+impl Point {
+    pub fn get(&self) -> i32 {
+        self.x
+    }
+}
+
+pub fn free_fn() -> i32 { 1 }
+""", [
+        (2, 3, True),
+        (2, 5, False),
+        (7, 7, True),    # single-line body owns its own line
+    ]),
+    ('.java', """\
+public class User {
+    public String name() {
+        return this.name;
+    }
+}
+""", [
+        (2, 3, True),
+        (2, 5, False),
+    ]),
+    ('.py', """\
+import re
+
+_MAX_RETRY = 5
+
+def build(payload):
+    # comment with { brace }
+    s = "brace { not structural } don't"
+    if payload:
+        return s
+    return None
+
+async def drain(items):
+    out = []
+    for x in items:
+        out.append(x)
+    return out
+
+class Point:
+    name = "origin"
+
+    def get(self):
+        t = '''triple { brace }'''
+        return t
+
+    def move(self, d):
+        return d
+
+def helper():
+    return 1
+""", [
+        (5, 9, True),     # build body
+        (5, 11, False),   # past build's body (blank before drain)
+        (12, 15, True),   # drain body
+        (21, 23, True),   # Point.get body
+        (21, 25, False),  # past Point.get body (def move)
+        (18, 25, True),   # Point body includes nested methods
+    ]),
+    ('.js', """\
+export class Registry {
+  register(id) {
+    return id
+  }
+}
+
+export function drain(s = "a {b} c") {
+  const tpl = `body { color: red }`
+  return s + tpl
+}
+
+const helper = () => {
+  return 1
+}
+""", [
+        (2, 3, True),     # register body
+        (2, 5, False),    # past register's closing brace
+        (7, 9, True),     # drain body (string + template have braces)
+        (7, 11, False),   # past drain's closing brace
+        (12, 13, True),   # helper arrow-fn body
+    ]),
+]
+
 
 def cmd_selftest(args):
     import tempfile
@@ -878,6 +993,24 @@ def cmd_selftest(args):
         if not ok:
             fails += 1
         print(f"{'PASS' if ok else 'FAIL'}  real syncPodCertificateRequest: body-end={be} expected=394")
+
+    # Runtime-path spans across every indexed language. Each case pins a
+    # declaration line and asserts both an in-body line and an out-of-body line,
+    # so a span that is too short (swallowed by a string brace) or too long
+    # (missing the real closing brace) both fail.
+    for ext, source, cases in LANG_BODY_CASES:
+        with tempfile.NamedTemporaryFile('w', suffix=ext, delete=False) as f:
+            f.write(source)
+            tmp = f.name
+        for defline, target, want in cases:
+            got = in_body(tmp, defline, target)
+            ok = (got[0] == want)
+            if not ok:
+                fails += 1
+            print(f"{'PASS' if ok else 'FAIL'}  {ext} line{defline}->line{target}: "
+                  f"in-span={got[0]} expected={want} (span_end={got[1]})")
+        os.unlink(tmp)
+
     print(f"\n{fails} failure(s)")
     return 1 if fails else 0
 
