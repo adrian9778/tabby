@@ -1,6 +1,6 @@
 # 专题：`llama-server`（生成 / 编译 / 使用 / 代码调用）
 
-> **代码基准**：`adrian@25131952b`（2026-12-22 复核）；llama.cpp 子模块 `952a47f455fbd92e2659b98b9b6317a2dafeb532`（`gguf-v0.17.1-337-g952a47f45`）。相对 `0f096c276` 无源码改动（`build.rs` 在 macOS + `cuda` feature 下显式跳过 CUDA 后端：`crates/llama-cpp-server/build.rs` · `main` `+21`，warn 后回落 Metal），本文 §2.2 与 §3.1 已覆盖该分支；`crates/`、`ee/` 相对 `0f096c276` 零 diff（2026-12-22 复核）。 本次（2026-12-22）按最新 skill 复核并重排：**新增 §2.3**（`create_embedding` 向量进程的完整链路——开关门控、`EmbeddingServer`、`embedding=true` 的命令行差异、HTTP `/embeddings` 客户端、失败口径与全链路函数调用过程）；**原 §2.3 顺延为 §2.4**（`create_completion_and_chat` 函数级详解）；两节末尾各补一张「全链路函数调用过程」顺序表，把调用链细化到每个函数。两节均按「A 主流程图 / B 编号白话讲解 / C 单一锚点表」三段式组织。
+> **代码基准**：`adrian@25131952b`（2026-12-22 复核）；llama.cpp 子模块 `952a47f455fbd92e2659b98b9b6317a2dafeb532`（`gguf-v0.17.1-337-g952a47f45`）。相对 `0f096c276` 无源码改动（`build.rs` 在 macOS + `cuda` feature 下显式跳过 CUDA 后端：`crates/llama-cpp-server/build.rs` · `main` `+21`，warn 后回落 Metal），本文 §2.2 与 §3.1 已覆盖该分支；`crates/`、`ee/` 相对 `0f096c276` 零 diff（2026-12-22 复核）。 本次（2026-12-22）按最新 skill 复核并重排：**新增 §2.3**（`create_embedding` 向量进程的完整链路——开关门控、`EmbeddingServer`、`embedding=true` 的命令行差异、HTTP `/embeddings` 客户端、失败口径与全链路函数调用过程）；**原 §2.3 顺延为 §2.4**（`create_completion_and_chat` 函数级详解）；两节末尾各补一张「全链路函数调用过程」顺序表，把调用链细化到每个函数。两节均按「A 主流程图 / B 编号白话讲解 / C 单一锚点表」三段式组织。**本轮再补 §2.5**（`LlamaCppSupervisor::new` 详解）——原文档只把它当「一个锚点」引用，从未摊开讲过：八参逐个的去向、命令行如何逐项叠加、同步段与看护任务的边界、以及「退出闸门只护启动期」「正常退出反而变成紧循环」「spawn 失败的 panic 调用方收不到」三条反直觉行为；并据此订正了 §0.2 第 7 行与 §2.2.4 两处与源码矛盾的旧结论。
 > **范围**：讲清 Tabby 里 `llama-server` 这个二进制**从哪来**（源码归属 + 构建期 CMake 编译 + CI 打包）、**怎么被用起来**（运行时 Tabby 拉起子进程、封装成 trait 对象）、以及**完整代码调用链**（从 `serve.rs::main` 到 `LlamaCppSupervisor` 到子进程，再到释放）。**不覆盖**：`tabby serve` 启动全流程的其它环节（见 `topic-serve-startup`）、模型权重的下载（见 `topic-model-download`）、单个推理请求内部的 token 生成算法（那是 llama.cpp 的事）。
 > **术语**：`llama-server` = 上游 llama.cpp 提供的推理服务可执行文件；Supervisor = `LlamaCppSupervisor`（Tabby 侧的看护结构）；Local 模型 = `ModelConfig::Local`（本地 GGUF，需要 llama-server）；Http 模型 = `ModelConfig::Http`（外接 OpenAI 兼容 API，**不用** llama-server）。
 
@@ -22,8 +22,9 @@
 | 4 | 产物被复制到 `target/<profile>/`，**与 `tabby` 同目录**——这是运行期能被找到的前提 | `crates/llama-cpp-server/build.rs` · `main` `+73` `copy_to_output` |
 | 5 | 运行期 llama-server 跑在**子进程**，Tabby 只当**本地 HTTP 客户端**（`http://127.0.0.1:<port>`） | `crates/llama-cpp-server/src/lib.rs` · `api_endpoint` `+0` `api_endpoint` |
 | 6 | 进程数量由配置决定：同模型时补全/对话**共享 1 个**，embedding 单独 1 个，Http 槽位**不起** | `crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+0` `create_completion_and_chat` |
-| 7 | 崩溃自愈：子进程挂了**自动重启**；「启动 60s 内连续失败 5 次」才整体退出 | `crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+130` |
-| 8 | 释放是**被动两级**：`Drop` → `handle.abort()` → `kill_on_drop` 杀子进程；随主进程退出 | `crates/llama-cpp-server/src/supervisor.rs` · `impl Drop` · `drop` `+0` + `:65` |
+| 7 | 崩溃自愈：子进程挂了**自动重启**；退出判定是「启动后 **60 秒内**、且失败计数已到 **5**」→ 在**第 6 次失败**时整体退出；**超过 60 秒后永不退出**，只无限重启 | `crates/llama-cpp-server/src/supervisor.rs` · `LlamaCppSupervisor.new` `+130` |
+| 8 | 释放是**被动两级**：`Drop` → `handle.abort()` → `kill_on_drop` 杀子进程；随主进程退出 | `crates/llama-cpp-server/src/supervisor.rs` · `impl Drop` · `drop` `+0` + `LlamaCppSupervisor.new` `+40` |
+| 9 | `LlamaCppSupervisor::new` **不同步启动任何进程**：它只起一个看护任务就返回；真正 `spawn` 发生在那个任务里，因此「spawn 失败」的 panic **不会传给调用方**，调用方的就绪轮询会永远转下去 | `crates/llama-cpp-server/src/supervisor.rs` · `LlamaCppSupervisor.new` `+19` `+69`；详见 §2.5 |
 
 ---
 
@@ -231,8 +232,8 @@ flowchart TD
 - **a 定位二进制**：在当前可执行文件**同级目录**里找文件名以 `llama-server` 开头的项（所以 `llama-server`、`llama-server-metal` 这类都算），找不到再回退 `which("llama-server")` 查 PATH；都没有就 panic「Failed to locate llama-server binary…」。安装包把 llama-server 和 tabby 放在同一目录，所以这一步失败通常是安装不完整或用了没带 llama-server 的精简构建。
 - **b 选空闲端口**：在 `30888..40000` 里从低到高找第一个能 `TcpListener::bind` 成功的端口；每个 Supervisor 实例独立扫一次，所以多进程天然错开。全部占满会 `expect("Failed to find available port")` panic。
 - **c 拼命令行并 spawn**：把模型路径、上下文长度、GPU 层数、并行数、模板等拼成 llama-server 的参数数组，`stdout/stderr` 重定向到管道以便解析，然后 spawn。
-- **d 等就绪**：轮询 `/health` 直到返回 2xx，每次 1 秒超时、失败隔 1 秒再试，**期间主线程是阻塞的**。所以启动阶段看起来「卡住」是正常的——它在等子进程把权重加载进显存。
-- **e 起看护循环**：单独一个任务盯着子进程退出。异常退出会先解析 stderr 抓出可读原因，然后重启；但 **60 秒窗口内失败 5 次就认定不可恢复，直接让整个 Tabby 退出**——这是为了避免「反复崩溃—反复重启」把机器拖死。
+- **d 等就绪**：轮询 `/health` 直到返回 2xx，每次请求 1 秒超时，**期间主线程是阻塞的**。所以启动阶段看起来「卡住」是正常的——它在等子进程把权重加载进显存。注意重试间隔分两种：**连接失败**（端口还没监听）才 `sleep(1s)`；**拿到 503**（端口已监听、模型正在加载）则**不 sleep、直接下一轮**，是紧循环（见 §2.5.4）。
+- **e 起看护循环**：单独一个任务盯着子进程退出。异常退出会先解析 stderr 抓出可读原因，然后重启；但**只要还在启动后的前 60 秒内、且已经失败过 5 次，就认定不可恢复，直接让整个 Tabby 退出**——这是为了避免「启动期反复崩溃—反复重启」把机器拖死。**注意时间窗的边界**：`Instant` 从进 `new` 那一刻开始计，进程稳定跑过 60 秒后再崩，这个退出条件就永远不成立，只会无限重启（详见 §2.5.7）。
 
 **⑬ 第二次分流：补全要不要再起一个**：拿两个槽的配置做**逐字段全等**比较，相等就复用刚才那个进程，不等就为补全再起一个。**这里是最容易被误解的一点**：比较的不是「模型 ID 是否相同」，而是整份本地模型配置是否完全一致。两个槽写同一个模型名，但上下文长度或并行数不同，依然会被判成「不同模型」而起两个进程——各自按自己槽位的参数跑。
 
@@ -288,22 +289,23 @@ flowchart TD
 
 **c 拼命令行并 spawn**——命令行由模型路径、上下文长度、GPU 层数、并行数、模板、是否 Flash Attention 等组成，**全部取自当前这个槽位的配置**；`stdout` 与 `stderr` 都接管道，供看护循环解析失败原因。spawn 成功不代表可用——此刻权重还没加载进显存。
 
-**d 等就绪**——轮询 `/health`：每次请求 1 秒超时，失败后隔 1 秒重试，直到返回 2xx 才返回。**这段时间主线程阻塞**，所以「启动卡住十几秒」在加载大模型时是正常现象，不要误判成死锁。
+**d 等就绪**——轮询 `/health`：每次请求 1 秒超时，直到返回 2xx 才返回。**这段时间主线程阻塞**，所以「启动卡住十几秒」在加载大模型时是正常现象，不要误判成死锁。重试间隔有两种，差别很大：请求**根本没发出去/连不上**（端口未监听）→ 打一行 debug 并 `sleep(1s)`；请求**拿到了非 2xx 响应**（模型加载期的 `503`）→ **既不打日志也不 sleep，立刻下一轮**。也就是说加载权重的那几十秒里，它是**全速紧循环**（§2.5.4）。
 
 **e 起看护循环**——一个独立任务盯着子进程退出：正常退出就结束；异常退出先解析 stderr 给出可读原因，然后重启。但**60 秒内累计失败 5 次就放弃**，直接让整个 Tabby 进程退出。为什么这么设计：反复崩溃重启会让显存碎片化、把机器拖死，不如快速失败把问题暴露给人。
 
 #### 2.2.4 看护与自愈：什么时候会重启、什么时候会整体退出
 
-**小结**：子进程的生死由看护循环统一管理，判定规则只有两条——「同一个窗口内失败够不够 5 次」和「是不是正常退出」。
+**小结**：子进程的生死由看护循环统一管理，判定规则只有两条——「**启动后前 60 秒内**、失败计数是否已到 5」和「是不是正常退出」。**60 秒是一个一次性闸门，不是滚动窗口**——过闸之后不再有任何「失败太多就退出」的保护。本节是速览，逐条机理（计数在什么时机 +1、`exit(1)` 到底在第几次失败时触发）见 §2.5.7。
 
 | 情形 | 看护循环的动作 | 用户可见现象 |
 |---|---|---|
-| 子进程正常退出（收到终止信号） | 不重启，任务结束 | 服务跟着停 |
-| 子进程异常退出，60 秒窗口内失败次数 < 5 | 记录原因后重启 | 日志出现重启记录，服务短暂不可用后恢复 |
-| 子进程异常退出，60 秒窗口内失败次数 ≥ 5 | 打印最后原因，整个 Tabby 退出 | 进程消失、端口不再监听 |
-| 权重加载失败（如显存不足） | 属于异常退出，会先重试到上限再整体退出 | 日志给出 stderr 里抓到的可读原因（如显存不足） |
+| 子进程正常退出（退出码 `0`） | 不重启，**直接再进下一轮循环**（不是「任务结束」） | 死循环空转：反复 spawn→立刻退出→反复记日志，见 §2.5.7 |
+| 异常退出，启动后 < 60s 且计数 < 5 | 记录原因、计数 +1、隔 1 秒重启 | 日志出现重启记录，服务短暂不可用后恢复 |
+| 异常退出，启动后 < 60s 且计数已 = 5 | 打印最后原因后 `exit(1)` | 进程消失、端口不再监听 |
+| 异常退出，启动后 ≥ 60s | **不退出**，只无限重启（每次隔 1 秒） | 日志被重启记录刷屏，服务始终不可用 |
+| 权重加载失败（如显存不足） | 属于异常退出，按上面三行走 | 日志给出 stderr 里抓到的可读原因（如显存不足） |
 
-**为什么用「次数」而不是「立即退出」**：单次崩溃常是瞬时问题（端口竞争、临时内存压力），直接退出会让用户频繁手工重启；但无限重启又会掩盖真实故障，所以用「窗口 + 次数」两个阈值同时兜住两端。
+**为什么用「次数」而不是「立即退出」**：单次崩溃常是瞬时问题（端口竞争、临时内存压力），直接退出会让用户频繁手工重启；但无限重启又会掩盖真实故障，所以用「时间窗 + 次数」两个阈值同时兜住两端。**但这套设计有一个非对称的缺口**：时间窗只覆盖启动期，运行期崩溃没有上限——理由与后果见 §2.5.7 末尾。
 
 #### 2.2.5 释放：最后一个持有者才真正停进程
 
@@ -432,7 +434,7 @@ flowchart TD
 | 参数 | 来源 | 为什么需要 | 若缺失/错误的后果 |
 |---|---|---|---|
 | `num_gpu_layers` | `llama.num_gpu_layers` | 决定 `-ngl` 是否出现；`>0` 才上 GPU | 为 `0` 时整个参数缺失，进程纯 CPU 跑，速度骤降但不报错 |
-| `model_path` | `resolve_model_path` 的结果 | `-m` 指向 GGUF 入口文件 | 传错路径 → llama-server 启动即崩 → 看护循环 5 次/60s → 整个 Tabby 退出 |
+| `model_path` | `resolve_model_path` 的结果 | `-m` 指向 GGUF 入口文件 | 传错路径 → llama-server 启动即崩 → 看护循环在启动后 60s 内第 6 次失败时 `exit(1)` → 整个 Tabby 退出 |
 | `parallelism` | `llama.parallelism` | `-np` 并发槽位数，决定同时处理几个请求 | 过小 → 排队；过大 → 显存翻倍 |
 | `enable_fast_attention` | `llama.enable_fast_attention.unwrap_or_default()` | `-fa` 快速注意力 | 默认 `false`，不开也正确只是慢 |
 | `context_size` | `llama.context_size` | `--ctx-size` 上下文窗口 | 过小 → 长输入被截断；过大 → 显存翻倍 |
@@ -541,10 +543,10 @@ flowchart TD
 | 2 | ⑤ 模型入口查不到 | `panic: Model not found` | 发生在起进程之前 |
 | 3 | ⑥ 二进制找不到 | `panic: Failed to locate llama-server binary` | 安装不完整或没带 `binary` feature |
 | 4 | ⑥ 端口区间全占 | `panic: Failed to find available port` | `30888..40000` 全占 |
-| 5 | ⑥ spawn 失败 | `panic: Failed to start llama-server <embedding>` | 二进制存在但不可执行 |
-| 6 | ⑦ 就绪轮询永不返回 2xx | **不 panic**，无限重试 | 子进程反复崩 → 看护循环 5 次/60s → `exit(1)` |
+| 5 | ⑥ spawn 失败 | **不向调用方报错**：panic 发生在看护任务里，`new` 已经返回了 | 二进制存在但不可执行；`start()` 会无限等下去，直到看护循环 `exit(1)`（§2.5.7） |
+| 6 | ⑦ 就绪轮询永不返回 2xx | **不 panic**，无限重试（连不上 `sleep(1s)`；收到 503 不 sleep） | 子进程反复崩 → 启动后 60s 内第 6 次失败时 `exit(1)` |
 
-> **为什么「就绪轮询」是无限重试而不是有限重试？** 看护循环（`supervisor.rs` · `LlamaCppSupervisor.new` `+85`~`+140`）负责的是「进程**起来了但反复崩溃**」的自愈；`start()` 负责的是「进程**还没起来**就持续等」。两者分工明确：`start()` 只在 `GET /health` 未返回 2xx 时**继续等**，不计数；真正计数的是子进程崩溃后的看护重启。所以「权重加载要十几秒」不会触发「5 次/60s 退出」——那是**崩溃自愈**的阈值，不是**启动等待**的阈值。只有子进程真正崩了（加载失败、显存不足等），看护循环才会在 60 秒内累计 5 次崩溃并 `exit(1)` 带走整个 Tabby。这个区分是排查「启动卡住」与「启动后整体退出」两类现象的分水岭。
+> **为什么「就绪轮询」是无限重试而不是有限重试？** 看护循环（`crates/llama-cpp-server/src/supervisor.rs` · `LlamaCppSupervisor.new` `+85`~`+140`）负责的是「进程**起来了但反复崩溃**」的自愈；`start()` 负责的是「进程**还没起来**就持续等」。两者分工明确：`start()` 只在 `GET /health` 未返回 2xx 时**继续等**，不计数；真正计数的是子进程崩溃后的看护重启。所以「权重加载要十几秒」不会触发「5 次/60s 退出」——那是**崩溃自愈**的阈值，不是**启动等待**的阈值。只有子进程真正崩了（加载失败、显存不足等），看护循环才会在**启动后 60 秒内**累计 5 次崩溃、并在第 6 次崩溃时 `exit(1)` 带走整个 Tabby（判定细节见 §2.5.7）。这个区分是排查「启动卡住」与「启动后整体退出」两类现象的分水岭。
 
 > **与 §2.4 失败口径最大的不同**：向量链**没有**「模板缺失」这类失败（2.3.1 第 4 点）——`EmbeddingServer::new` 不传 `chat_template`，`create_embedding` 也不校验 `prompt_template`。向量化不需要模板，所以「向量进程起不来」只可能是开关/入口/二进制/端口/spawn/健康六类原因之一。这六类里，**除第 1 类（开关没开，静默返回 `None`）外，其余五类都是 panic**，且全部发生在 `serve::main` 的向量装配阶段——所以「向量进程起不来」绝不会表现为「服务起来了但语义搜索报错」，而是**启动即失败**（第 2~5 类）或**启动挂住**（第 6 类）。
 
@@ -660,7 +662,7 @@ flowchart TD
 
 **④ 真正起进程的地方**：用对话模型的配置构造一个看护器（Supervisor），名字固定叫 `chat`，`embedding` 标志传 `false`（这是它与向量进程的**唯一**命令行差别，见 2.3.6），把 chat 模板包成 `Some` 传进去。构造这个看护器本身就是「把配置变成一条命令」的过程——二进制定位、端口分配、参数拼装、`spawn`、看护任务注册全在这里面。所以图里 ④ 下挂的四个 panic 分支（二进制找不到 / 端口全占 / spawn 失败）都是这一小步内部的。
 
-**⑤ 等它就绪**：看护器构造完只是「进程被拉起」，**还不代表能接请求**。这里阻塞轮询本地健康检查端点，每次 1 秒超时、失败隔 1 秒重试，直到返回 2xx 才返回。这段时间主线程是卡住的——加载大模型时「启动像卡住十几秒」完全正常，不是死锁。
+**⑤ 等它就绪**：看护器构造完只是「进程被拉起」，**还不代表能接请求**。这里阻塞轮询本地健康检查端点，每次请求 1 秒超时，直到返回 2xx 才返回。这段时间主线程是卡住的——加载大模型时「启动像卡住十几秒」完全正常，不是死锁。重试节奏分两种：连不上 → `sleep(1s)` 再来；拿到 503（模型加载中）→ **不 sleep、不打日志，立刻下一轮**（§2.5.4）。
 
 **⑥ 把进程包装成上层认识的对话流**：封装时写死三样东西——接口类型标记 `openai/chat`、模型名固定 `local`、本地限流每分钟 6000 次。从此上层只拿 trait 对象，不知道背后是本地二进制还是远端 API，这正是同一份代码能跑本地模型也能连 OpenAI 兼容服务的根。
 
@@ -799,7 +801,7 @@ flowchart TD
 | 5 | ④ 二进制找不到 | `panic: Failed to locate llama-server binary, ...` | 安装不完整或没带 `binary` feature 的精简构建 |
 | 6 | ④ 端口区间全占 | `panic: Failed to find available port` | `30888..40000` 每个端口都 bind 失败 |
 | 7 | ④ spawn 失败 | `panic: Failed to start llama-server <chat> with command ...` | 二进制存在但不可执行 / 权限问题 |
-| 8 | ⑤ 就绪轮询永不返回 2xx | **不 panic**，无限 `sleep(1s)` 循环 | 子进程反复崩 → 看护循环累计 5 次/60s → `exit(1)` 带走整个 Tabby |
+| 8 | ⑤ 就绪轮询永不返回 2xx | **不 panic**，无限重试（连不上时 `sleep(1s)`，收到 503 时**不 sleep**） | 子进程反复崩 → 看护循环在启动后 60s 内第 6 次失败时 `exit(1)` 带走整个 Tabby |
 | 9 | ⑧ 补全侧起第 2 个进程失败 | 同 5/6/7，但 `name` 打成 `completion` | 此时**对话进程已经起来了**，退出会留下已就绪的对话侧——这是与 1~7 最大的差别 |
 
 > **序 8 与序 9 是两处最容易被误判的地方**：序 8 看起来像「启动卡死」，实际是健康检查永远过不了（常见于模型加载失败、显存不足，子进程在崩、看护循环在重启）；序 9 的失败发生在链的中段，日志里会有两个名字不同的 `llama-server` 条目，别当成同一个进程的问题。
@@ -834,6 +836,307 @@ flowchart TD
 
 ---
 
+## 2.5 `LlamaCppSupervisor::new` 详解：从「一个配置」到「一个在跑的子进程」
+
+**小结**（本节只讲这一个构造函数，讲够为止）：
+
+1. **它只在入口处同步做两件事**（定位二进制、选空闲端口），其余全部塞进一个 `tokio::spawn` 的看护任务里。所以 `new` **返回得快得离谱**，返回时子进程**大概率还没 spawn**，更不用说加载好模型。这是本函数最反直觉、也最容易误判的一条：`new` 返回 ≠ 进程已起 ≠ 服务可用。
+2. **八个参数分三组**：**三个无条件进命令行**（`model_path`→`-m`、`parallelism`→`-np`、`context_size`→`--ctx-size`）、**四个带开关**（`num_gpu_layers`→`-ngl`（`0` 时消失）、`embedding`→`--embedding --ubatch-size`、`chat_template`→`--chat-template`、`enable_fast_attention`→`-fa`）、**一个是纯标签**（`name` 只进日志，不进命令行）。`name` 是 `&'static str`——不能拼字符串，只能在三个写死的字面量里选（`"chat"` / `"completion"` / `"embedding"`）。
+3. **参数拼装是逐项叠加的**：命令行的最终内容 = **三个恒定参数 + 最多四个条件参数 + 最多一个环境变量参数（`-t`）**。带开关的项在条件不成立时**整段消失**（不是传空值、也不是传默认值）。其中 `-t` 的取值来自**环境变量**而非配置，是唯一一处「配置之外还能改命令行」的口子。
+4. **`stdout` 被丢弃、`stderr` 被接管**：从这一行开始，llama-server 的一切可读信息只能从 stderr 拿；`GET /health` 的行被过滤掉——因为上游会为**每一个**请求往 stderr 打一行 `request: GET /health <ip> <code>`（`server.cpp:3683`），而模型加载期间调用方是**无节流**地探健康检查（§2.5.4），不过滤就会把 100 格的环形队列填满健康检查行、把真正的错误挤掉。
+5. **看护循环是 `loop` 而不是 `while`**：它没有「退出」分支，只有「继续下一轮」——正常退出也继续，异常退出重启后继续。唯一能让它停下的是 `Drop`（`handle.abort()`）或 `std::process::exit(1)`。
+6. **退出条件是「一次性闸门」，不是滚动窗口**：`retry_count >= 5 && initial_time.elapsed() < 60s`。计数与时间窗都在**进 `new` 那一刻**开始算，所以它保护的是**启动期**；进程稳定跑过 60 秒后再崩，就永远不会触发退出，只会无限重启。这是 §2.2.4 那张表的准确版本。
+7. **失败有两种完全不同的可见形态**：`new` 内部的 panic（二进制找不到、端口全占）会**同步抛给调用方**、直接终止启动；而 `spawn` 失败、健康检查不过、反复崩溃的 panic/`exit(1)` 都发生在**另一个任务里**，调用方只看到「就绪轮询永远转」。
+
+> **与 §2.2 / §2.3 / §2.4 的关系**：§2.2 的 ⑫ 五小步、§2.3 的 ⑥⑦、§2.4 的 ④⑤，指的都是本函数。前三节回答「什么时候调它、调完接着干什么」，本节回答「它内部到底做了什么、每个参数去哪儿了、哪一步会以什么方式失败」。**本节不重复进程数量矩阵与引用计数**（那是 §2.4.7 / §2.4.8 的事），只把「一次 `new` 调用」这一个动作摊到函数体级别。
+
+### 2.5.1 函数签名与四个调用点
+
+| 项 | 内容 |
+|---|---|
+| 函数 | `LlamaCppSupervisor::new`（`crates/llama-cpp-server/src/supervisor.rs` · `LlamaCppSupervisor.new` `+0`，函数体 `+0`~`+146`） |
+| 输入 | 8 个参数（按声明顺序）：`name: &'static str`、`num_gpu_layers: u16`、`embedding: bool`、`model_path: &str`、`parallelism: u8`、`chat_template: Option<String>`、`enable_fast_attention: bool`、`context_size: usize` |
+| 输出 | `LlamaCppSupervisor { name, port, handle }`——**返回时子进程尚未启动**（看护任务里才 spawn） |
+| 同步/异步 | **同步函数**（不是 `async fn`），但内部 `tokio::spawn`；调用方必须已在 tokio runtime 里 |
+| 副作用（同步部分） | 读一次当前可执行文件目录（定位二进制）、bind 一次端口（探测）、`tokio::spawn` 一个任务 |
+| 副作用（异步部分） | 循环内：拼命令行、`spawn` 子进程、读 stderr、等退出、`sleep(1s)`、必要时 `exit(1)` |
+| 生命周期 | 返回的 `handle` 在 `Drop` 里被 `abort()`（§2.5.9）；`command.kill_on_drop(true)` 保证子进程随任务被回收 |
+
+**四个调用点，全部在 `crates/llama-cpp-server/src/lib.rs`**（`grep LlamaCppSupervisor::new` 只命中这四处，别处没有）：
+
+| # | 调用点（文件 · 符号 +偏移） | `name` | `embedding` | `chat_template` | 归属进程 |
+|---|---|---|---|---|---|
+| 1 | `crates/llama-cpp-server/src/lib.rs` · `EmbeddingServer.new` `+7` | `"embedding"` | `true` | `None` | 向量进程（§2.3） |
+| 2 | `crates/llama-cpp-server/src/lib.rs` · `CompletionServer.new` `+7` | `"completion"` | `false` | `None` | 补全独立进程（§2.4 ⑧-b） |
+| 3 | `crates/llama-cpp-server/src/lib.rs` · `ChatCompletionServer.new` `+7` | `"chat"` | `false` | `Some(..)` | 对话进程（§2.4 ④） |
+| 4 | `crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+17` | `"chat"` | `false` | `Some(..)` | 补全与对话**共用**的进程（§2.4.8） |
+
+> 第 4 处与第 3 处**参数完全相同**，区别只在**谁持有返回的 `Arc`**：第 3 处把 `LlamaCppSupervisor` 包进 `ChatCompletionServer`，第 4 处自己 `Arc::new(..)` 再 `clone()` 分给补全与对话两侧，于是两侧共享同一个子进程与同一个引用计数。**所以「进程个数」看的是走哪条路径，而不是 `new` 被调了几次**——这是 §2.4.7 那张矩阵的由来。
+
+**为什么 `name` 是 `&'static str` 而不是 `String`？** 因为它只被两处消费：日志里的 `<{}>` 占位、以及 `Self { name, .. }` 存进结构体。它**不影响命令行、不影响行为**，纯粹是「这条日志属于哪个进程」的标签。用 `&'static str` 换掉一次分配，代价是调用方不能拼名字——所以本仓只有 `"embedding"` / `"chat"` / `"completion"` 三个字面量，**改名字要改源码**。若哪天要支持「用户自定义进程名」，这个签名会第一个挡住你。
+
+### 2.5.2 A 段 · 函数内部主流程图
+
+> 第一行写「谁发起了什么」：某个 `*Server::new` 拿到一份模型配置后交给本函数。图里把「同步返回」与「异步任务内」两条时间线画在一起，因为**它们才是理解本函数的关键**——返回之后发生的事，调用方是看不见的。
+
+```mermaid
+flowchart TD
+    IN["某个 Server::new 把 8 个参数交给 LlamaCppSupervisor::new"] --> S1{"① 定位二进制 find_binary_name()"}
+    S1 -->|"同级目录有 llama-server* 前缀项"| S2["② 选空闲端口<br/>30888..40000 第一个能 bind 的"]
+    S1 -->|"同级目录没有，但 PATH 里有"| S2
+    S1 -->|"两处都没有"| EP1["panic：Failed to locate llama-server binary<br/>（同步抛给调用方，启动终止）"]
+    S2 -->|"30888..40000 全占"| EP2["panic：Failed to find available port<br/>（同步抛给调用方，启动终止）"]
+    S2 --> S3["③ 初始化计数与计时起点<br/>retry_count = 0 / initial_time = now"]
+    S3 --> S4["④ tokio::spawn 看护任务 → 立即返回 Self"]
+    S4 --> OUT1["【调用方此刻拿到 supervisor】<br/>子进程还没起、port 已定、handle 已存"]
+    S4 -.->|"↓ 以下在另一个任务里，调用方看不到"| L1["⑤ loop 顶部：用 current_exe 的同级目录 + 二进制名拼绝对路径"]
+    L1 --> L2["⑥ 逐项叠参数：-m / --cont-batching / --port / -np / --ctx-size<br/>+ kill_on_drop / stderr=piped / stdout=null"]
+    L2 --> L3{"⑦ 环境变量 LLAMA_CPP_N_THREADS 存在？"}
+    L3 -->|"是"| L3a["追加 -t &lt;n&gt;"]
+    L3 -->|"否"| L4
+    L3a --> L4{"⑧ num_gpu_layers &gt; 0？"}
+    L4 -->|"是"| L4a["追加 -ngl &lt;n&gt;"]
+    L4 -->|"否（显式 0）"| L5
+    L4a --> L5{"⑨ embedding 为真？"}
+    L5 -->|"是"| L5a["追加 --embedding --ubatch-size &lt;4096 或环境变量&gt;"]
+    L5 -->|"否"| L6
+    L5a --> L6{"⑩ chat_template 为 Some？"}
+    L6 -->|"是"| L6a["追加 --chat-template &lt;模板&gt;"]
+    L6 -->|"否"| L7
+    L6a --> L7{"⑪ enable_fast_attention 为真？"}
+    L7 -->|"是"| L7a["追加 -fa"]
+    L7 -->|"否"| SPAWN
+    L7a --> SPAWN["⑫ command.spawn()"]
+    SPAWN -->|"失败（不可执行/权限）"| EP3["panic：Failed to start llama-server &lt;name&gt;<br/>（在任务里，调用方收不到）"]
+    SPAWN -->|"成功"| L8["⑬ 接管 stderr → BufReader::lines()<br/>建 100 条容量的 VecDeque"]
+    L8 --> L9["⑭ 取 wait 句柄 + 循环读 stderr<br/>过滤含 GET /health 的行，其余入队（超 100 挤掉最旧）"]
+    L9 -->|"stderr EOF（进程已死）"| L10["⑮ 取退出码（拿不到按 -1）"]
+    L10 --> L11{"⑯ 退出码 != 0？"}
+    L11 -->|"否：正常退出"| L1
+    L11 -->|"是：异常退出"| L12["⑰ warn 打印退出码 + 完整命令行<br/>首次失败才把缓存的 stderr 打出来<br/>命中已知错误模式则打印建议"]
+    L12 --> L13{"⑱ retry_count &gt;= 5 且<br/>initial_time.elapsed() &lt; 60s？"}
+    L13 -->|"是"| EP4["eprintln + std::process::exit(1)<br/>整个 Tabby 退出"]
+    L13 -->|"否"| L14["⑲ retry_count += 1<br/>sleep(1s) → 回到 ⑤ 重新 spawn"]
+    L14 --> L1
+```
+
+### 2.5.3 B 段 · 逐步白话讲解
+
+**① 定位二进制**——先看自己所在目录里有没有名字以 `llama-server` 开头的文件（发布包把两者放在一起），有就取**第一个**；没有再去 `PATH` 里找 `llama-server`。两处都没有就直接炸，报文里写明了「请确认二进制与当前可执行文件在同一目录」。这是唯一一处「报错能说清是安装问题」的地方，所以它的报文值得记住。
+
+**② 选空闲端口**——从 `30888` 往上找第一个能绑上的端口，上限 `40000`。注意它做的是**试绑**（bind 一下成功就立刻放手），不是真的占住；真正占住端口的是随后 spawn 的子进程。所以理论上存在「两次 `new` 之间被别人抢走端口」的窗口，实际很难撞上（区间够大、启动是串行的）。全部占满就炸——这个报错在容器里很常见，因为容器常把端口范围卡得很窄。
+
+**③ 初始化计数与计时**——`retry_count` 从 0 起，`initial_time` 取**当前时刻**。这两样东西的生命周期是「整个 supervisor」，而不是「每一轮循环」——所以它们是**累计**的，不是每轮重置。这一点直接决定了第 ⑱ 步的语义，后文专门讲。
+
+**④ 起看护任务并立刻返回**——`tokio::spawn` 把后面所有事都甩给另一个任务，`new` 立刻返回。**这是全函数最需要记住的一行**：调用方拿到的 `supervisor` 此刻只有「端口号 + 一个任务句柄」，子进程可能还没被 spawn，也可能已经 spawn 了但还在加载权重。所以「`new` 成功了」这件事**什么都不能保证**。真正确认可用，是调用方再调 `start()` 轮询健康检查（§2.5.4）。
+
+**⑤ 拼二进制绝对路径**——注意这里**又读了一次** `current_exe`，并且是 `expect`：拿不到当前可执行路径就 panic。之所以重复读，是因为第 ① 步只拿到了「名字」，而 spawn 需要「绝对路径」。这一步在**每一轮循环里都执行**（不是只算一次）——所以如果二进制在运行期被删掉，重启时会在这一步炸。
+
+**⑥ 叠基础参数**——按固定顺序拼：模型路径、连续批处理、端口、并行数、上下文长度。同时设三个进程属性：`kill_on_drop`（句柄被 drop 时连带杀子进程，这是「不残留孤儿」的机制基础）、stderr 接管道、stdout 丢弃。**stdout 丢弃是有意的**：llama-server 的进度信息也走 stderr，stdout 上基本没东西，留着只是多一条没人读的管道。
+
+**⑦ 线程数来自环境变量**——`LLAMA_CPP_N_THREADS` 存在才追加 `-t`。这是本函数**唯一一处不经过 `LocalModelConfig` 的输入**：配置里根本没有线程数这一项，想调只能设环境变量。它的实际含义是「换个环境变量就能调线程数，但配置文件里改不了」，排查时容易漏。
+
+**⑧ GPU 层数**——`num_gpu_layers > 0` 才追加 `-ngl`。传 `0` 就整段消失，进程纯 CPU 跑。**这里没有「默认值兜底」**：默认值 `9999` 是配置层（serde）给的，到了本函数眼里只有一个数字，`0` 就是「不要这个参数」。
+
+**⑨ embedding 开关**——为真才追加 `--embedding` 与 `--ubatch-size`，后者取 `LLAMA_CPP_EMBEDDING_N_UBATCH_SIZE`，缺省 `4096`。这两个参数**必须成对出现**：`--embedding` 让 llama-server 只走向量化路径，`--ubatch-size` 给它一个合适的物理批大小。只有向量进程会走到这里。
+
+**⑩ 对话模板**——`Some` 才追加 `--chat-template`。所以补全进程与向量进程的命令行里**没有这个参数**；对话进程有。模板内容是上层从 `tabby.json` 或模型注册表读出来传进来的，本函数只负责原样塞进命令行。
+
+**⑪ 快速注意力**——为真才追加 `-fa`。它是**无值开关**（llama.cpp 侧不接受参数），所以代码里是 `.arg("-fa")` 而不是「参数名 + 值」。
+
+**⑫ spawn**——真正启动进程的地方。失败（二进制不可执行、权限不足）会 panic，报文带上了完整命令行。**但这个 panic 在任务里**，调用方看不到（见 §2.5.7 的「两种失败形态」）。
+
+**⑬ ⑭ 接管 stderr**——把 stderr 转成按行迭代，并准备一个最多 100 条的环形队列。循环里逐行读，**跳过包含 `GET /health` 的行**。这一条不是可有可无的优化：上游的请求日志器（`crates/llama-cpp-server/llama.cpp/tools/server/server.cpp:3675` `log_server_request`）会给每个请求打一行 `request: GET /health 127.0.0.1 <code>`，而调用方在模型加载期间是**无节流**地探（§2.5.4），几百毫秒就能刷出上百行。不过滤的话，`cudaMalloc` 那行真正的错误会被这些健康检查行反复挤出队列。
+
+**⑮ ⑯ 等退出并判断**——stderr 读到 EOF 说明进程没了，此时去取退出码。**取不到退出码时按 `-1` 处理**（被信号杀死的情况），也就是**一律当成异常**。
+
+**⑰ 报错与建议**——异常退出时先打一条 warn（带退出码与完整命令行），**只有第一次失败才把缓存的 stderr 全打出来**（否则重启几十次会把日志刷爆）。同时逐行过一遍已知错误模式：`cudaMalloc` 失败给「换小模型 / 降 GPU 占用」的建议；x86 上 `Illegal instruction` 且 CPU 不支持 AVX2 给「去 llama.cpp releases 下兼容二进制」的建议。**命中第一条建议就 `break`**——后面的错误行不再分析。
+
+**⑱ 退出判定**——两个条件**同时**成立才退出：累计失败次数已到 5，**且**从进 `new` 算起还没到 60 秒。注意 `retry_count` 是在这一步**之后**才 +1 的，所以「`>= 5` 成立」意味着**这是第 6 次失败**。时间窗是「一次性闸门」：一旦 `elapsed()` 超过 60 秒，这个条件就永远为假，之后无论再崩多少次都不会退出。
+
+**⑲ 隔一秒重来**——计数 +1、睡 1 秒、回到 ⑤ 重新拼路径重新 spawn。**整个循环没有「正常退出」的分支**：退出码为 0 时连 `sleep` 都不做，直接回到 ⑤ 再 spawn 一次——见 §2.5.7 末尾。
+
+### 2.5.4 与 `start()` 的分工：一个起，一个等
+
+**小结**：`new` 只负责「把进程拉起来」（还未必拉得起来），`start` 只负责「等它能用」。两者之间没有回调、没有事件，纯靠调用方主动轮询。
+
+| 维度 | `new` | `start` |
+|---|---|---|
+| 是否 `async` | 否（同步返回） | 是（`pub async fn`） |
+| 是否阻塞 | 不阻塞（把活甩给任务） | **阻塞**调用方，直到健康检查通过 |
+| 是否感知「进程起来了」 | 不感知（返回时可能还没 spawn） | 间接感知（能收到 2xx 就说明起来了） |
+| 失败如何表现 | 二进制/端口问题 → 同步 panic；spawn 问题 → 任务内 panic | 永不返回错误，只无限重试 |
+| 超时 | 无 | 单次请求 1 秒；**总时长无上限** |
+| 重试节奏 | — | **连不上才 `sleep(1s)`；收到 503 不 sleep，紧循环**（见下） |
+| 幂等性 | 每次调用都新起一个任务 | 可重复调用，通过就返回 |
+
+**重试节奏是这里最容易写错的一条。** 看 `start()` 的循环结构：`let Ok(resp) = client.get(...).send().await else { debug!(..); sleep(1s); continue; };`——**`sleep` 只挂在「请求失败」这个 `else` 分支上**。拿到响应（哪怕是 `503`）会走到循环末尾，而循环末尾没有 `sleep`，于是**立刻发起下一次请求**。两个分支的行为完全不同：
+
+| 情形 | 会不会 sleep | 会不会打日志 | 实际频率 |
+|---|---|---|---|
+| 端口还没监听（连接被拒） | **会**，`sleep(1s)` | 会，debug 级 `not ready yet` | 每秒 1 次 |
+| 端口已监听、模型正在加载（`503`） | **不会** | **不会**（连 debug 都没有） | **无节流，能多快就多快** |
+
+为什么这条值得单独写？因为**加载权重的几十秒恰好落在第二种情形**：llama-server 是先把 HTTP 端口开起来、再慢慢加载模型的（§2.5.4 下一段），所以这段时间 `start()` 拿到的全是 `503`，它就在**全速空转**——每一次循环都是一个完整的本地 HTTP 往返 + JSON 解析。对大模型（加载几十秒到几分钟）这意味着一轮轮的请求轰炸，同时也解释了为什么这段时间**日志里一个字都没有**（两条 debug 都不打）。
+
+反过来也说明：**看到日志里连续出现 `not ready yet`，意味着端口还没起来，而不是模型在加载**。这是一个可以直接用来区分两种「启动慢」的判据。
+
+**上游证据（为什么「503 = 正在加载」这个等式成立）**：vendored 子模块里的启动顺序是**先监听、后加载**——`crates/llama-cpp-server/llama.cpp/tools/server/server.cpp:4939-4960` 先 `bind_to_port`、再起线程 `listen_after_bind()`，然后 `server.cpp:4964` 才开始 `load_model`；状态变量在 `server.cpp:3743` 初始化为 `SERVER_STATE_LOADING_MODEL`，直到 `server.cpp:4976` `state.store(SERVER_STATE_READY)` 才切换。也就是说**从「端口可连」到「ready」之间，整个模型加载期都处在 LOADING_MODEL**。这段时间里 pre-routing 中间件（`server.cpp:3842`）对除 `/models`、`/v1/models`、`/api/tags` 之外的一切路径——**包括 `/health` 自己**——都返回 `ERROR_TYPE_UNAVAILABLE`，而 `format_error_response`（`server.cpp:1127`）把该类型映射成 **HTTP 503**。`handle_health`（`server.cpp:3887`）里的注释「error and loading states are handled by middleware」说的正是这件事：它自己只负责在 ready 后回 `{"status":"ok"}`。
+
+> 这段上游行为**不是 Tabby 的契约**，而是「2xx 代表可用」这一判断的**唯一依据**。升级 llama.cpp 子模块时值得复核三点：`SERVER_STATE_LOADING_MODEL` 是否仍是初值、`/health` 是否仍被中间件拦、`ERROR_TYPE_UNAVAILABLE` 是否仍映射 503。
+
+**为什么健康检查要绕过代理？** `start()` 用 `no_proxy()` 建客户端。若本机 `HTTP_PROXY` 指向上游，普通客户端会把 `http://127.0.0.1:<port>/health` 也发给代理，代理当然连不上，于是**永远等不到 2xx**。这类环境下现象是「启动卡死、没有任何错误日志」，因为连接失败分支只在 debug 级别打一行「not ready yet」（生产默认 `info`，看不到），而 503 分支**连 debug 都不打**。
+
+**为什么健康检查返回 2xx 就代表「可用」？** 这依赖 llama-server 的行为：它在**模型加载完成之前**就把 HTTP 端口开起来监听，但对绝大多数请求返回 `503`（中间件按服务状态拦），只有加载完成、状态切到 ready 之后才正常应答。所以「2xx」等价于「模型已经在显存里了」。这一点在升级 llama.cpp 子模块时值得复核——它属于**上游行为**，不是 Tabby 的契约。
+
+### 2.5.5 八参逐个看：从哪来、去哪了、缺了会怎样
+
+**小结**：八个参数按用途分三组——四个决定命令行（`model_path`/`parallelism`/`context_size`/`num_gpu_layers`）、三个是条件开关（`embedding`/`chat_template`/`enable_fast_attention`）、一个是纯标签（`name`）。
+
+| 参数 | 类型 | 来源（配置字段或调用点常量） | 落到命令行的形态 | 缺省 / 边界行为 |
+|---|---|---|---|---|
+| `name` | `&'static str` | 调用点写死（`"chat"` / `"completion"` / `"embedding"`） | **不进命令行**，只进日志 | 无缺省；改名字要改源码 |
+| `num_gpu_layers` | `u16` | `LocalModelConfig.num_gpu_layers`（serde 默认 `9999`） | `-ngl <n>` | `0` → 整段消失，纯 CPU |
+| `embedding` | `bool` | 调用点常量（向量 `true`，其余 `false`） | `--embedding --ubatch-size <n>` | `false` → 两段都消失 |
+| `model_path` | `&str` | `resolve_model_path(model_id)` 的结果（已解析成 GGUF 入口） | `-m <path>` | 路径错 → 子进程起不来 → 看护循环重启 |
+| `parallelism` | `u8` | `LocalModelConfig.parallelism`（默认 `4`） | `-np <n>` | 恒出现；过小排队、过大显存翻倍 |
+| `chat_template` | `Option<String>` | 对话侧 `resolve_prompt_info().chat_template`；其余传 `None` | `--chat-template <模板>` | `None` → 整段消失（补全/向量进程没有它） |
+| `enable_fast_attention` | `bool` | `enable_fast_attention.unwrap_or_default()`（即 `None`→`false`） | `-fa`（无值） | `false` → 整段消失 |
+| `context_size` | `usize` | `LocalModelConfig.context_size`（默认 `4096`） | `--ctx-size <n>` | 恒出现；过小截断、过大显存翻倍 |
+
+**两个由这张表直接推出的反直觉结论：**
+
+1. **`num_gpu_layers = 0` 与「不写这个字段」是两回事**。不写 → serde 给 `9999` → `-ngl 9999` 出现；显式写 `0` → 本函数看到 `0` → 整段消失 → 纯 CPU。本函数**不做任何兜底**，「0 就是不要这个参数」这个语义完全由调用方传进来的值决定。
+2. **`-t` 不在这张表里**，因为它**根本不来自参数**——只有 `LLAMA_CPP_N_THREADS` 环境变量能让它出现。所以「命令行里的线程数」在配置文件里找不到出处，这是排查时最容易走错的一条。
+
+**`parallelism` 与 `context_size` 的关系值得单独说一句**：llama-server 把 `--ctx-size` 的**总**上下文按 `--parallel` 均分给每个槽位。所以「配了 `ctx-size 4096` + `parallelism 4`」实际每路只有 1024 token 的窗口。这是上游行为，不是 Tabby 的计算，但它解释了为什么「上下文看着够、实际却被截断」。
+
+### 2.5.6 C 段 · 步骤 ↔ 源码锚点
+
+> 本节所有代码位置只在这张表出现。偏移 = 符号定义行 + 数字（`new` 的定义行是 `fn new(` 那一行）。
+
+| 步骤 | 位置（文件 · 符号 +偏移） | 这一步在代码里是什么 |
+|---|---|---|
+| ① 定位二进制 | `crates/llama-cpp-server/src/supervisor.rs` · `LlamaCppSupervisor.new` `+10` | `let Some(binary_name) = find_binary_name() else { panic!(...) }` |
+| ① 目录扫描 | 同上 · `find_binary_name` `+9` | `read_dir(binary_dir)` + 过滤 `starts_with("llama-server")` + `.next()` |
+| ① PATH 回退 | 同上 · `find_binary_name` `+6` | `which("llama-server").ok().map(...)` |
+| ① 当前可执行 | 同上 · `find_binary_name` `+1` | `current_exe().expect(...)` + `parent()` |
+| ② 选端口 | `crates/llama-cpp-server/src/supervisor.rs` · `LlamaCppSupervisor.new` `+15` | `let port = get_available_port();` |
+| ② 端口区间 | 同上 · `get_available_port` `+1` | `(30888..40000).find(|p| port_is_available(*p)).expect(...)` |
+| ② 试绑 | 同上 · `port_is_available` `+1` | `TcpListener::bind(("127.0.0.1", port)).is_ok()` |
+| ③ 计数归零 | `crates/llama-cpp-server/src/supervisor.rs` · `LlamaCppSupervisor.new` `+16` | `let mut retry_count = 0;` |
+| ③ 计时起点 | 同上 · `LlamaCppSupervisor.new` `+17` | `let initial_time = Instant::now();` |
+| ④ 起任务 | 同上 · `LlamaCppSupervisor.new` `+19` | `tokio::spawn(async move { loop { ... } })` |
+| ④ 返回 | 同上 · `LlamaCppSupervisor.new` `+145` | `Self { name, handle, port }` |
+| ⑤ 拼路径 | 同上 · `LlamaCppSupervisor.new` `+21` | `current_exe().expect(..).parent().expect(..).join(&binary_name)` |
+| ⑥ 基础参数 | 同上 · `LlamaCppSupervisor.new` `+30` | `-m` / `--cont-batching` / `--port` / `-np` / `--ctx-size` 五组 |
+| ⑥ 进程属性 | 同上 · `LlamaCppSupervisor.new` `+40` | `.kill_on_drop(true).stderr(piped).stdout(null)` |
+| ⑦ 线程数 | 同上 · `LlamaCppSupervisor.new` `+44` | `if let Ok(n) = var("LLAMA_CPP_N_THREADS") { command.arg("-t").arg(n) }` |
+| ⑧ GPU 层 | 同上 · `LlamaCppSupervisor.new` `+48` | `if num_gpu_layers > 0 { .arg("-ngl").arg(...) }` |
+| ⑨ 向量参数 | 同上 · `LlamaCppSupervisor.new` `+52` | `if embedding { .arg("--embedding").arg("--ubatch-size").arg(...) }` |
+| ⑨ ubatch 缺省 | 同上 · `LlamaCppSupervisor.new` `+56` | `var("LLAMA_CPP_EMBEDDING_N_UBATCH_SIZE").unwrap_or("4096".into())` |
+| ⑩ 对话模板 | 同上 · `LlamaCppSupervisor.new` `+59` | `if let Some(t) = chat_template.as_ref() { .arg("--chat-template").arg(t) }` |
+| ⑪ 快速注意力 | 同上 · `LlamaCppSupervisor.new` `+63` | `if enable_fast_attention { command.arg("-fa") }` |
+| ⑫ 命令行快照 | 同上 · `LlamaCppSupervisor.new` `+67` | `let command_args = format!("{:?}", command);` |
+| ⑫ spawn | 同上 · `LlamaCppSupervisor.new` `+69` | `command.spawn().unwrap_or_else(\|e\| panic!("Failed to start llama-server <{}> with command {:?}: {}", ...))` |
+| ⑬ stderr 接管 | 同上 · `LlamaCppSupervisor.new` `+76` | `BufReader::new(process.stderr.take().expect(...)).lines()` |
+| ⑬ 环形队列 | 同上 · `LlamaCppSupervisor.new` `+83` | `VecDeque::with_capacity(100)` |
+| ⑭ wait 句柄 | 同上 · `LlamaCppSupervisor.new` `+85` | `let wait_handle = process.wait();` |
+| ⑭ 逐行读 | 同上 · `LlamaCppSupervisor.new` `+87` | `while let Ok(Some(line)) = stderr.next_line().await` |
+| ⑭ 健康检查过滤 | 同上 · `LlamaCppSupervisor.new` `+88` | `if !line.contains("GET /health") { ... }` |
+| ⑭ 挤出最旧 | 同上 · `LlamaCppSupervisor.new` `+89` | `if error_lines.len() >= 100 { error_lines.pop_front(); }` |
+| ⑮ 退出码 | 同上 · `LlamaCppSupervisor.new` `+96` | `wait_handle.await.ok().and_then(\|s\| s.code()).unwrap_or(-1)` |
+| ⑰ 异常分支 | 同上 · `LlamaCppSupervisor.new` `+98` | `if status_code != 0 {`（**退出码 0 时整段跳过**，见 §2.5.7） |
+| ⑰ warn | 同上 · `LlamaCppSupervisor.new` `+99` | `warn!("llama-server <{}> exited with status code {}, args: `{}`", ...)` |
+| ⑰ 首次打印 | 同上 · `LlamaCppSupervisor.new` `+105` | `if retry_count == 0 { eprintln!(HeaderFormat::BoldRed ...) }` |
+| ⑰ 遍历缓存行 | 同上 · `LlamaCppSupervisor.new` `+112` | `for line in error_lines {`（按值消费队列；每轮循环开头会新建，所以不影响下一轮） |
+| ⑰ 逐行打印 | 同上 · `LlamaCppSupervisor.new` `+115` | `if retry_count == 0 { eprintln!("{}", line) }` |
+| ⑰ 建议 | 同上 · `LlamaCppSupervisor.new` `+117` | `if let Some(solution) = analyze_error_message(&line) { ... break; }` |
+| ⑱ 退出判定 | 同上 · `LlamaCppSupervisor.new` `+130` | `if retry_count >= 5 && initial_time.elapsed().as_secs() < 60` |
+| ⑱ fatal 报文 | 同上 · `LlamaCppSupervisor.new` `+131` | `eprintln!("llama-server <{}> encountered a fatal error. ...")` |
+| ⑱ 退出 | 同上 · `LlamaCppSupervisor.new` `+135` | `std::process::exit(1);` |
+| ⑲ 计数 +1 | 同上 · `LlamaCppSupervisor.new` `+138` | `retry_count += 1;` |
+| ⑲ 退避 | 同上 · `LlamaCppSupervisor.new` `+140` | `sleep(Duration::from_secs(1)).await` |
+| 建议：显存 | `crates/llama-cpp-server/src/supervisor.rs` · `analyze_error_message` `+1` | `if error_message.contains("cudaMalloc") { ... }` |
+| 建议：AVX2 | 同上 · `analyze_error_message` `+11` | `#[cfg(x86)]` + `contains("Illegal instruction")` + `!is_x86_feature_detected!("avx2")` |
+| 结构体字段 | `crates/llama-cpp-server/src/supervisor.rs` · `struct LlamaCppSupervisor` `+0` | `name` / `port` / `handle: JoinHandle<()>` |
+| 端口访问器 | 同上 · `LlamaCppSupervisor.port` `+1` | `self.port` |
+| 释放 | `crates/llama-cpp-server/src/supervisor.rs` · `impl Drop` · `drop` `+1` | `self.handle.abort();` |
+
+### 2.5.7 两种失败形态：为什么有的报错能看到、有的只能「卡住」
+
+**小结**：本函数是**一个同步入口 + 一个异步循环**的混合体。凡是发生在同步段（① ②）的失败，调用方能立刻看到并终止启动；凡是发生在循环里（⑤~⑲）的失败，**调用方一概收不到**，只能通过「就绪轮询永远不返回」间接感知。这是本节最实用的一条排查知识。
+
+| 失败点 | 发生在 | 调用方看到什么 | 最终结局 |
+|---|---|---|---|
+| ① 二进制找不到 | 同步段 | 立刻 panic，堆栈落在 `new` | 启动终止，进程退出码 101（panic） |
+| ② 端口全占 | 同步段 | 立刻 panic | 同上 |
+| ⑤ `current_exe` 失败 | 循环内 | **看不到**，只有任务崩掉 | 该 supervisor 再也不会重启子进程；`start()` 永远转 |
+| ⑫ spawn 失败 | 循环内 | **看不到**，只有任务 panic | 同上（任务已死，计数与重启全部停止） |
+| 子进程加载权重失败 | 循环内 | **看不到** | 子进程退出码非 0 → 计数 +1 → 重启；60s 内第 6 次 → `exit(1)` |
+| 子进程稳定运行后崩溃 | 循环内 | **看不到** | 计数 +1 → 重启（但**永不退出**，见下） |
+
+**为什么 `spawn` 失败会让 `start()` 永远转？** 因为 panic 发生在 `tokio::spawn` 出去的那个任务里：任务 panic 后**整个任务结束**（`handle` 变成「已完成」），而 `start()` 的循环**完全不看这个句柄**——它只反复请求 `/health`。于是现象是「日志里有一行 panic，然后启动永远卡住」。**排查判据**：如果日志里看到 `Failed to start llama-server` 却没有任何后续、进程也没退出，就是这种情况——它不是「启动慢」，是看护任务已经死了。
+
+**「60 秒闸门」到底保护了什么、漏掉了什么？**
+
+- **保护了**：启动期反复崩溃。模型路径错、显存不足、模板不兼容这类问题会让子进程**每次启动都崩**，没有闸门就会无限重启、把日志和显存拖死。闸门让它在第 6 次失败时直接退出，把问题暴露给人。
+- **漏掉了**：**运行期崩溃**。进程稳定跑过 60 秒之后再崩（比如请求把显存打爆、上游 OOM killer 杀进程），`elapsed()` 已经大于 60，退出条件恒假，于是它**只重启、永不退出**。此时服务会在「起来—崩—起来」之间无限循环，而 Tabby 主进程始终活着、端口始终在监听、健康检查在重启窗口内还会短暂通过。**这是最难排查的一类故障**：日志里满是 `Attempting to restart the llama-server...`，但没有任何一条说「这个进程已经起不来了」。
+- **还有一个细节**：`retry_count` 只增不减，且**跨「正常运行期」累计**。也就是说，启动期崩过 3 次、之后稳定跑了 10 分钟、再崩 3 次——此时 `retry_count` 已经到 6，但 `elapsed()` 早就超过 60 秒，所以**依然不退出**。反过来说，如果启动期崩了 5 次（正好卡在闸门边缘）、第 6 次发生在 59 秒，它会在「其实已经快加载好了」的时候退出。这两处都说明：**「窗口 + 次数」的实际语义是「启动期失败计数」，不是「最近的失败频率」**。
+
+**为什么正常退出（退出码 0）反而更糟？** 因为退出码为 0 时，`if status_code != 0` 整段被跳过——**不打印、不计数、不 sleep**，直接回到 `loop` 顶部重新 spawn。后果是：
+
+- 没有任何日志说明「进程正常退出了」，排查时只能看到 stderr 里 llama-server 自己打的收尾信息；
+- 计数不涨，闸门永远不触发；
+- 没有 1 秒退避，于是变成一个**紧循环**：spawn → 立刻退出 → spawn → ……CPU 会被这一轮轮 fork/exec 吃掉。
+
+实践中什么时候会出现「正常退出」？最典型是子进程收到 **SIGTERM/SIGINT 并优雅收尾后返回 0**。也就是说，**如果有人在 Tabby 运行时手工 `kill`（默认信号）了 llama-server 子进程，得到的就是这种紧循环**，而不是「重启一次」。这解释了为什么手工 kill 子进程做「自愈演练」时，观察到的现象和预期不一样——预期是「重启一次然后恢复」，实际可能是「疯狂重启直到你自己去停掉 Tabby」。
+
+### 2.5.8 一次真实配置走一遍
+
+设 `config.toml` 里对话模型用默认字段（`parallelism=4`、`num_gpu_layers=9999`、`enable_fast_attention=None`、`context_size=4096`），未设 `LLAMA_CPP_N_THREADS`，`PATH` 里有代理但 `/health` 走 `no_proxy`：
+
+| 步骤 | 发生了什么 | 可观察结果 |
+|---|---|---|
+| ① | 在 `tabby` 同级目录找到 `llama-server` | 无输出（成功路径不打日志） |
+| ② | 试绑 `30888` 成功 | `port = 30888` |
+| ③④ | 计数归零、计时开始、起任务、**`new` 返回** | **此刻日志里什么都还没有** |
+| ⑤⑥ | 任务里拼出绝对路径与五个基础参数 | — |
+| ⑦ | 未设环境变量 → 无 `-t` | 命令行里看不到线程数 |
+| ⑧ | `9999 > 0` → `-ngl 9999` | — |
+| ⑨ | `embedding = false` → 无 `--embedding` | — |
+| ⑩ | `chat_template = Some(...)` → `--chat-template <模板>` | — |
+| ⑪ | `enable_fast_attention = false` → 无 `-fa` | — |
+| ⑫ | spawn 成功 | 子进程开始加载权重（stderr 有进度） |
+| 调用方 | 紧接着调 `start()`，**全速**探 `/health`（拿到 503 不 sleep） | 只有「连不上」分支才打 debug `not ready yet`；503 分支完全静默 |
+| 加载完成 | llama-server 状态切 ready，`/health` 返回 2xx | `llama-server <chat> started successfully` |
+
+最终命令行（macOS、无环境变量）：
+
+```text
+<tabby 同级目录>/llama-server -m <TABBY_ROOT>/model/<模型>/ggml/model-00001-of-00001.gguf \
+  --cont-batching --port 30888 -np 4 --ctx-size 4096 -ngl 9999 --chat-template <模板>
+```
+
+**反例（把 `num_gpu_layers` 显式写成 `0`）**：命令行里的 `-ngl 9999` **整段消失**，其余不变。进程纯 CPU 跑，能正常启动、不报错，只是慢一个数量级——这是最容易「以为配了但没生效」的一处。
+
+**反例（手工 `kill <pid>` 掉子进程）**：子进程优雅收尾、退出码 0 → 看护循环不计数、不打印、不 sleep，**立刻再 spawn 一个**。若这个新进程能正常起来，看起来像「重启了一次」；若它起不来（比如端口被上一个进程的 TIME_WAIT 占着，或模型文件被删），就会进入 2.5.7 末尾说的紧循环。
+
+### 2.5.9 易错点与边界
+
+1. **`new` 返回 ≠ 进程已起**：同步段只做定位二进制与选端口。任何「`new` 之后就能发请求」的假设都是错的，必须再 `start()`。
+2. **`name` 不进命令行**：它只影响日志里的 `<chat>` / `<completion>` / `<embedding>`。看到日志里两个不同名字，说明确实起了两个进程，不是同一个进程的两条日志。
+3. **`-t` 只认环境变量**：`LocalModelConfig` 里没有线程数字段。想调线程数只能 `LLAMA_CPP_N_THREADS=<n>`，且它对**所有** llama-server 进程同时生效（向量、对话、补全都会读到同一个值）。
+4. **`-fa` 是无值开关**：写成 `-fa true` 会被 llama.cpp 当成非法参数。代码里已经是 `.arg("-fa")`，不要「顺手补个值」。
+5. **`--ubatch-size` 与 `--embedding` 绑定**：只有向量进程有这对参数。看命令行里有没有 `--embedding` 就能判断这是哪个进程。
+6. **`stdout` 被丢弃**：`Stdio::null()` 意味着 llama-server 的标准输出没有任何去处。所有可读信息只走 stderr，且 `GET /health` 行被过滤——排查时别去 stdout 找。
+7. **stderr 只留 100 行、且只在首次失败时打印**：这是「日志刷屏」与「看得见原因」之间的取舍。第二次及以后的失败只打 warn，不打内容——所以**真正有用的错误详情往往只出现一次**，日志被轮转掉就没了。
+8. **端口是「试绑后放手」**：`get_available_port` 只验证「此刻能绑」，不占住。多进程同时启动时理论上可能抢到同一个端口，实际靠「区间够大 + 启动串行」规避，代码里没有额外保护。
+9. **`Drop` 只 abort 任务，不显式 kill 进程**：杀子进程靠的是 `kill_on_drop(true)`（句柄 drop 时触发）。所以**主进程被 `SIGKILL` 时这个机制不生效**，子进程可能残留——这一条属于未实测缺口（§3.2）。
+10. **60 秒闸门只护启动期**：稳定运行后的崩溃永远不会触发退出（§2.5.7）。想判断「是不是在无限重启」，看日志里 `Attempting to restart` 的**时间分布**——集中在启动后 1 分钟内 = 会退出；散布在几小时里 = 不会退出、会一直转。
+
+---
+
 
 ## 3. 验证、缺口与关联
 
@@ -849,9 +1152,10 @@ flowchart TD
 ### 3.2 已知缺口（均为读码推断，未做进程级实测）
 
 - [ ] **释放路径**：`Drop`→`abort`→`kill_on_drop` 的实际回收、主进程被 `SIGKILL` 时子进程是否残留为孤儿——未实测。
-- [ ] **崩溃自愈边界**：未人为 kill 子进程验证重启与「5 次/60s 退出」。
+- [ ] **崩溃自愈边界**：未人为 kill 子进程验证重启与「60 秒闸门」。§2.5.7 据此给出的三条判断（启动期第 6 次失败才退出、超过 60 秒后永不退出、退出码 0 会变成不计数不 sleep 的紧循环）全部是读码推断——**未实测**。尤其第三条反直觉，实测时要注意：手工 `kill <pid>` 发的是 SIGTERM，子进程优雅收尾后返回 0，预期现象是「立刻再起一个」而不是「退避 1 秒后再起」。
 - [ ] **各 GPU 后端（cuda/rocm/vulkan）实际编译**：本机 Apple Silicon 只能验 Metal 路径。
 - [ ] **`GGML_NATIVE=OFF` 跨机分发**：未在异构机器上验证产物可移植性。
+- [ ] **`LlamaCppSupervisor::new` §2.5 的进程级行为**：本节结论全部来自读码 + 上游 README/源码，未真起进程观测。具体未验的四项：①「`new` 返回时子进程可能还没 spawn」——需要在 `new` 返回瞬间查进程表才能坐实；②「`GET /health` 行被过滤后队列不会被打满」——未在长跑实例上数过实际 stderr 行数；③「主进程被 `SIGKILL` 时 `kill_on_drop` 不生效、子进程残留」——`kill_on_drop` 是 `Drop` 触发的，而 `SIGKILL` 不给 `Drop` 机会，这一条在原理上成立但未实测；④「端口 30888~40000 试绑即放手、多进程并发时理论上可撞」——未构造并发场景；⑤「`start()` 在模型加载期拿到 503 后不 sleep、全速紧循环」——这是**读码**得出的（`sleep` 只在请求失败的 `else` 分支），未在加载大模型时抓过包或数过 QPS 坐实，实际会被本地 HTTP 往返耗时自然节流到某个速率，但代码层面**没有任何退避**。
 - [ ] **向量（embedding）链路 §2.3**：`create_embedding` 全链路（开关门控、`EmbeddingServer::new`、`--embedding --ubatch-size` 命令行差异、HTTP `/embeddings` 客户端解析、失败口径 6 条）均为读码推断，未做进程级实测——未真启一个向量进程观测端口占用、未实测开关关闭时 `semantic_search` 的挂载行为。
 
 ### 3.3 源码索引
@@ -868,6 +1172,10 @@ flowchart TD
 | `find_binary_name` | `crates/llama-cpp-server/src/supervisor.rs` · `find_binary_name` `+0` |
 | `get_available_port` | `crates/llama-cpp-server/src/supervisor.rs` · `get_available_port` `+0` |
 | `Drop` | `crates/llama-cpp-server/src/supervisor.rs` · `impl Drop` · `drop` `+0` |
+| `struct LlamaCppSupervisor`（`name`/`port`/`handle` 三字段） | `crates/llama-cpp-server/src/supervisor.rs` · `struct LlamaCppSupervisor` `+0` |
+| `port`（访问器） | `crates/llama-cpp-server/src/supervisor.rs` · `LlamaCppSupervisor.port` `+0` |
+| `analyze_error_message`（cudaMalloc / Illegal instruction 两条建议） | `crates/llama-cpp-server/src/supervisor.rs` · `analyze_error_message` `+0` |
+| `port_is_available`（试绑即放手） | `crates/llama-cpp-server/src/supervisor.rs` · `port_is_available` `+0` |
 | `main`（两处起进程：向量槽 `+15`、补全/对话槽 `+60`） | `crates/tabby/src/serve.rs` · `main` `+0` |
 | `load_completion_and_chat` | `crates/tabby/src/services/model/mod.rs` · `load_completion_and_chat` `+0` |
 | `release-llama-server-binary` / `package-from-upstream` | `.github/workflows/release.yml` · `release-llama-server-binary` `+0` / `package-from-upstream` `+0` |
