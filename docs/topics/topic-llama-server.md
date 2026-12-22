@@ -1,6 +1,6 @@
 # 专题：`llama-server`（生成 / 编译 / 使用 / 代码调用）
 
-> **代码基准**：`adrian@0f096c276`（2026-12-17 复核）；llama.cpp 子模块 `952a47f455fbd92e2659b98b9b6317a2dafeb532`（`gguf-v0.17.1-337-g952a47f45`）。相对 `3424897` 无源码改动（`build.rs` 在 macOS + `cuda` feature 下显式跳过 CUDA 后端：`crates/llama-cpp-server/build.rs` · `main` `+21`，warn 后回落 Metal），本文 §2.2 与 §3.1 已覆盖该分支。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff。**本次新增 §2.3**：`create_completion_and_chat` 函数级详解（这是整条启动链上唯一真正 spawn 子进程的入口）——A 主流程图 / B 白话讲解 / C 单一锚点表，另含六配置字段→命令行映射、进程数量矩阵、引用计数与失败口径。
+> **代码基准**：`adrian@25131952b`（2026-12-22 复核）；llama.cpp 子模块 `952a47f455fbd92e2659b98b9b6317a2dafeb532`（`gguf-v0.17.1-337-g952a47f45`）。相对 `0f096c276` 无源码改动（`build.rs` 在 macOS + `cuda` feature 下显式跳过 CUDA 后端：`crates/llama-cpp-server/build.rs` · `main` `+21`，warn 后回落 Metal），本文 §2.2 与 §3.1 已覆盖该分支；`crates/`、`ee/` 相对 `0f096c276` 零 diff（2026-12-22 复核）。 本次（2026-12-22）按最新 skill 复核并重排：**新增 §2.3**（`create_embedding` 向量进程的完整链路——开关门控、`EmbeddingServer`、`embedding=true` 的命令行差异、HTTP `/embeddings` 客户端、失败口径与全链路函数调用过程）；**原 §2.3 顺延为 §2.4**（`create_completion_and_chat` 函数级详解）；两节末尾各补一张「全链路函数调用过程」顺序表，把调用链细化到每个函数。两节均按「A 主流程图 / B 编号白话讲解 / C 单一锚点表」三段式组织。
 > **范围**：讲清 Tabby 里 `llama-server` 这个二进制**从哪来**（源码归属 + 构建期 CMake 编译 + CI 打包）、**怎么被用起来**（运行时 Tabby 拉起子进程、封装成 trait 对象）、以及**完整代码调用链**（从 `serve.rs::main` 到 `LlamaCppSupervisor` 到子进程，再到释放）。**不覆盖**：`tabby serve` 启动全流程的其它环节（见 `topic-serve-startup`）、模型权重的下载（见 `topic-model-download`）、单个推理请求内部的 token 生成算法（那是 llama.cpp 的事）。
 > **术语**：`llama-server` = 上游 llama.cpp 提供的推理服务可执行文件；Supervisor = `LlamaCppSupervisor`（Tabby 侧的看护结构）；Local 模型 = `ModelConfig::Local`（本地 GGUF，需要 llama-server）；Http 模型 = `ModelConfig::Http`（外接 OpenAI 兼容 API，**不用** llama-server）。
 
@@ -363,7 +363,196 @@ flowchart TD
 
 ---
 
-## 2.3 `create_completion_and_chat` 详解：一个函数把 llama-server 真正起起来
+## 2.3 `create_embedding` 详解：向量（embedding）进程的完整链路
+
+**小结**（本节讲向量进程怎么被拉起、怎么把「一次向量化」落到 HTTP 请求，讲够为止）：
+
+1. 它是补全/对话之外**第二条、也独立的一条 llama-server 启动路径**：由 `TABBY_EMBEDDING_ENABLED=yes` 开关门控，默认**关闭**，开启后经 `serve::main` → `embedding::create` → `load_embedding` → `create_embedding` 四级转发才真正进到 `create_embedding`。
+2. 与 `create_completion_and_chat`（§2.4）不同，它**没有「同模型复用」的合并逻辑**——向量槽固定一个进程，名字固定 `embedding`，`embedding` 标志**恒为 `true`**（这是它与补全/对话进程在命令行上的唯一差异：多了 `--embedding --ubatch-size <n>`）。
+3. 它**不做「下载」也不做「模板解析」**：模型路径由 `resolve_model_path` 解析（同补全/对话共用同一函数），但**不需要 chat_template**（向量化没有对话模板概念），进函数前权重必须已就位（`load_model` 里对 embedding 槽单独 `download_model_if_needed`）。
+4. 它对上层暴露的是 `Embedding` trait（`embed(prompt) -> Vec<f32>`），封装在 `EmbeddingServer` 里；真正发 HTTP 请求的是 `http_api_bindings` 的 `LlamaCppEngine`，走 `/embeddings`（或旧版 `/embedding`）。
+5. **开关关闭时整个函数直接返回 `None`**，不碰二进制、不占端口、不起进程——这是「MCP 语义搜索不可用」的唯一原因，也是最容易被误判的一处。
+
+> **与 §2.2 的关系**：§2.2 的 ⑦⑧ 两步就是这条向量链在启动主流程上的投影。本节把这两步**函数级**摊开：开关在哪判定、四个配置字段怎么变成命令行、`embedding=true` 与 `false` 到底差在哪、HTTP 客户端如何解析响应、失败会是什么样。§2.4 处理补全/对话进程，本节处理向量进程，两节不共享任何代码路径。
+
+### 2.3.1 函数签名与它在链路上的位置
+
+| 项 | 内容 |
+|---|---|
+| 函数 | `create_embedding`（`crates/llama-cpp-server/src/lib.rs` · `create_embedding` `+0`，函数体 `+0`~`+21`） |
+| 输入 | `config: &ModelConfig`（一个**引用**，不消费；`ModelConfig` 是 `Local`/`Http` 的枚举） |
+| 输出 | `Option<Arc<dyn Embedding>>` —— 开关关或槽位无配置时为 `None` |
+| 异步 | `async fn`；`await` 点 3 处（`resolve_model_path`、`EmbeddingServer::new`、Http 分支的 `http_api_bindings::create_embedding`） |
+| 上游调用者（唯一） | `load_embedding`（`crates/tabby/src/services/model/mod.rs` · `load_embedding` `+0`） |
+| 再上一层 | `embedding::create`（`crates/tabby/src/services/embedding.rs` · `create` `+0`）→ `serve::main`（`crates/tabby/src/serve.rs` · `main` `+16`，条件 `is_embedding_service_enabled()`） |
+| 开关门控 | `is_embedding_service_enabled`（`crates/tabby-common/src/config.rs` · `is_embedding_service_enabled` `+0`）判 `TABBY_EMBEDDING_ENABLED=yes` |
+
+**前置条件（进函数之前必须已经成立）**：
+
+1. **开关已开**：`TABBY_EMBEDDING_ENABLED=yes`。否则 `serve::main` 根本不调 `embedding::create`，本函数也不会被调用。
+2. **权重已在磁盘**：`serve::main` 在 `load_model` 里对 `config.model.embedding` 槽（若是 `Local`）单独跑过 `download_model_if_needed`（`crates/tabby/src/serve.rs` · `main` `+17`，`ModelKind::Embedding`）。函数本身**不负责下载**。
+
+### 2.3.2 全链路函数调用过程（从 `serve::main` 到子进程就绪）
+
+> 这条链与 §2.4 的补全/对话链**完全独立**，只在 `serve::main` 这一层分叉。表内步骤按实际执行顺序编号；`embedding` 槽为 `Http` 时在第 ⑥ 步走右侧分支，**不起任何子进程**。
+
+| 步 | 调用者（文件 · 符号 +偏移） | 被调者（文件 · 符号 +偏移） | 这一步在代码里是什么 | 失败表现 |
+|---|---|---|---|---|
+| ① | `crates/tabby/src/serve.rs` · `main` `+16` | `crates/tabby/src/services/embedding.rs` · `create` `+0` | `embedding::create(&config.model.embedding).await`，外面包 `if is_embedding_service_enabled()` | 开关关 → 不调用 |
+| ② | `crates/tabby/src/services/embedding.rs` · `create` `+1` | `crates/tabby/src/services/model/mod.rs` · `load_embedding` `+0` | `model::load_embedding(config).await` | — |
+| ③ | `crates/tabby/src/services/model/mod.rs` · `load_embedding` `+1` | `crates/llama-cpp-server/src/lib.rs` · `create_embedding` `+0` | `llama_cpp_server::create_embedding(config).await` | — |
+| ④ | `crates/llama-cpp-server/src/lib.rs` · `create_embedding` `+1` | `crates/tabby-common/src/config.rs` · `is_embedding_service_enabled` `+0` | 再次判 `TABBY_EMBEDDING_ENABLED=yes`（双保险） | `false` → 直接 `return None` |
+| ⑤ | `crates/llama-cpp-server/src/lib.rs` · `create_embedding` `+5` | — | `match config` 分 `ModelConfig::Local` / `Http` | — |
+| ⑥-L | `crates/llama-cpp-server/src/lib.rs` · `create_embedding` `+8` | `resolve_model_path` `+0` | 槽位 Local：`resolve_model_path(&llama.model_id).await` 得 GGUF 入口 | 入口查不到 → `panic: Model not found` |
+| ⑥-L | `crates/llama-cpp-server/src/lib.rs` · `create_embedding` `+10` | `EmbeddingServer.new` `+0` | `EmbeddingServer::new(...)` 起向量进程并等就绪 | 见 2.3.8 |
+| ⑥-H | `crates/llama-cpp-server/src/lib.rs` · `create_embedding` `+6` | `crates/http-api-bindings/src/embedding/mod.rs` · `create` `+0` | 槽位 Http：`http_api_bindings::create_embedding(http).await`，**不起子进程** | 外部 API 失败 → 由调用方处理 |
+| ⑦ | `crates/llama-cpp-server/src/lib.rs` · `create_embedding` `+21` | — | `Some(Arc::new(EmbeddingServer))` 或 `Some(Arc<dyn Embedding>)` 返回 | — |
+
+### 2.3.3 `EmbeddingServer::new`：把配置变成一条 `embedding=true` 的 llama-server 命令
+
+`EmbeddingServer`（`crates/llama-cpp-server/src/lib.rs` · `EmbeddingServer` `+0`）是一个**非 `Arc` 值字段**持有的结构体——这与补全/对话侧的 `Arc<LlamaCppSupervisor>` 不同，向量进程没有「共享引用」概念，只有一个持有者。
+
+`EmbeddingServer::new`（`crates/llama-cpp-server/src/lib.rs` · `EmbeddingServer.new` `+0`，函数体 `+0`~`+30`）做的事，按顺序：
+
+1. **构造 Supervisor**：`LlamaCppSupervisor::new("embedding", num_gpu_layers, true, model_path, parallelism, None, enable_fast_attention, context_size)`。参数里**只有第二个 `embedding` 标志是 `true`**，`name` 写死 `"embedding"`，`chat_template` 传 `None`。这是它和 §2.4 进程在 `new` 调用上的**唯一差别**（除了名字）。
+2. **等就绪**：`server.start().await`——阻塞轮询 `/health` 直到 2xx（同 §2.4 ⑤，代码路径完全相同，只是名字不同）。
+3. **封装**：用 `server.port()` 拼 `HttpModelConfig`（`api_endpoint`、`rate_limit` 6000/分、`kind="llama.cpp/embedding"`），再 `http_api_bindings::create_embedding(&config).await` 得 `Arc<dyn Embedding>`。
+4. **返回 `Self { server, embedding }`**：`server` 字段标 `#[allow(unused)]`，意味着它只用来在 drop 时触发 `abort`（见 2.3.7）。
+
+> **关键差异**：`EmbeddingServer::new` 内部**没有** `if completion == chat` 那类合并判断（§2.4 ⑦）——向量槽永远单进程。也不存在「补全缺模板」这层校验（向量化不需要模板）。
+
+### 2.3.4 A 段 · 函数内部主流程图
+
+> 第一行写「谁发起了什么」：`load_embedding` 拿到 `&ModelConfig` 后交给本函数。其余一行一步，分支与结局全部画出。
+
+```mermaid
+flowchart TD
+    IN["load_embedding 把 &ModelConfig 交给 create_embedding"] --> S1{"① 开关 is_embedding_service_enabled()?<br/>（TABBY_EMBEDDING_ENABLED=yes）"}
+    S1 -->|"no（默认）"| OUTN["② return None<br/>不起进程、不占端口、MCP 语义搜索不挂"]
+    S1 -->|"yes"| S3{"③ config 是 Local 还是 Http？"}
+    S3 -->|"Http"| OUTE["④ http_api_bindings::create_embedding(http)<br/>调外部 API，零子进程"]
+    S3 -->|"Local"| S4["⑤ resolve_model_path(&llama.model_id)<br/>模型 ID → GGUF 入口路径"]
+    S4 -->|"入口查不到"| E4["panic：Model not found"]
+    S4 -->|"解析成功"| S5["⑥ EmbeddingServer::new(...)<br/>Supervisor::new(name=embedding, embedding=true)"]
+    S5 -->|"二进制找不到"| E5["panic：Failed to locate llama-server binary"]
+    S5 -->|"端口区间全占"| E6["panic：Failed to find available port"]
+    S5 -->|"spawn 失败"| E7["panic：Failed to start llama-server &lt;embedding&gt;"]
+    S5 -->|"就绪轮询"| S6["⑦ server.start().await 阻塞等 /health 2xx<br/>（权重加载期间主线程卡在这里）"]
+    S6 --> S7["⑧ 拼 HttpModelConfig：kind=llama.cpp/embedding<br/>rate_limit=6000/分 / api_endpoint=127.0.0.1:&lt;port&gt;"]
+    S7 --> S8["⑨ http_api_bindings::create_embedding(config)<br/>得 Arc&lt;dyn Embedding&gt;"]
+    S8 --> OUT["⑩ return Some(Arc::new(EmbeddingServer))<br/>上层只见 Embedding trait"]
+    S5 -.-> SUB["[子进程] llama-server<br/>-m 模型 --embedding --ubatch-size 4096<br/>--cont-batching --port 端口 -np 并行 --ctx-size 上下文<br/>（-ngl 仅 GPU 层数 &gt; 0）"]
+```
+
+### 2.3.5 B 段 · 逐步白话讲解
+
+**① 开关门控**：向量服务不是默认开的——环境变量 `TABBY_EMBEDDING_ENABLED` 必须精确等于 `yes` 才会走到这里。任何其它值（包括不设置）都算关。为什么这么做：语义检索/向量化是有代价的（要起一个独立 llama-server、占显存），默认关能让只做补全/对话的用户不背这个成本。
+
+**② 开关关的直接后果**：直接返回 `None`，一个二进制都不起、一个端口都不占。上层 `serve::main` 拿到 `None` 后，`code` 与 `docsearch` 都是 `None`，`/mcp/*` 的 `semantic_search` 工具不挂——这就是「MCP 语义搜索不可用」的根因，不是索引坏了，是开关没开。
+
+**③ 槽位分派**：`config.model.embedding` 是个 `ModelConfig` 枚举。`Http` 走外部 API（`http_api_bindings`，零子进程），`Local` 才走本函数后半段（起本地 llama-server）。所以「配了 `embedding.model` 指向本地 GGUF」不是充分条件，还得开关开。
+
+**⑤ 解析模型入口**：和补全/对话共用同一个 `resolve_model_path`——本地目录找 `ggml/` 下 `model-00001-of-` 前缀分片，注册表 ID 走 `ModelRegistry` 查。查不到直接 panic，发生在起进程之前。
+
+**⑥ 构造向量 Supervisor**：`name="embedding"`、`embedding=true` 是**与补全/对话进程唯一的命令行差别**——多了 `--embedding` 和 `--ubatch-size <n>` 两个参数（`n` 默认 4096，可用 `LLAMA_CPP_EMBEDDING_N_UBATCH_SIZE` 覆盖）。其它参数（`-m`/`--cont-batching`/`--port`/`-np`/`--ctx-size`/`-ngl`/`-fa`）与补全/对话完全一致。
+
+**⑦ 等就绪**：同 §2.4 ⑤，阻塞轮询 `/health`。向量进程通常最先被拉起（`serve::main` 里它在补全/对话装配之前执行），所以本机端口顺序是向量最先、对话其次、补全最后（仅双模型时）。
+
+**⑧⑨ 封装**：用实际端口拼 `HttpModelConfig`，`kind` 写死 `llama.cpp/embedding`，然后交给 `http_api_bindings` 的 `create_embedding` 拿到真正的 HTTP 客户端引擎。`EmbeddingServer` 把「子进程 + HTTP 客户端」打包成一个 `Embedding` trait 对象。
+
+**⑩ 返回**：上层从此只拿 `Arc<dyn Embedding>`，不知道背后是本地二进制还是外部 API。
+
+### 2.3.6 C 段 · 步骤 ↔ 源码锚点
+
+> 本节所有代码位置只在这张表出现。偏移 = 符号定义行 + 数字。
+
+| 步骤 | 位置（文件 · 符号 +偏移） | 这一步在代码里是什么 |
+|---|---|---|
+| ① 开关 | `crates/tabby-common/src/config.rs` · `is_embedding_service_enabled` `+0` | `std::env::var("TABBY_EMBEDDING_ENABLED") == "yes"` |
+| ① 开关 | `crates/tabby/src/serve.rs` · `main` `+15` | `if is_embedding_service_enabled()` 包住调用 |
+| ① 调用 | `crates/tabby/src/serve.rs` · `main` `+16` | `embedding::create(&config.model.embedding).await` |
+| ② 转发 | `crates/tabby/src/services/embedding.rs` · `create` `+1` | `model::load_embedding(config).await` |
+| ③ 转发 | `crates/tabby/src/services/model/mod.rs` · `load_embedding` `+1` | `llama_cpp_server::create_embedding(config).await` |
+| ③ 函数体 | `crates/llama-cpp-server/src/lib.rs` · `create_embedding` `+0` | 签名（`&ModelConfig` → `Option<Arc<dyn Embedding>>`） |
+| ① 再判 | 同上 · `create_embedding` `+1` | `if !is_embedding_service_enabled() { return None; }` |
+| ③ 分派 | 同上 · `create_embedding` `+5` | `match config` 分 `Local`/`Http` |
+| ⑥-H | 同上 · `create_embedding` `+6` | `ModelConfig::Http(http) => http_api_bindings::create_embedding(http).await` |
+| ⑤ 路径 | 同上 · `create_embedding` `+8` | `resolve_model_path(&llama.model_id).await` |
+| ⑥ 构造 | 同上 · `create_embedding` `+10` | `EmbeddingServer::new(...)`（`num_gpu_layers`/`model_path`/`parallelism`/`enable_fast_attention`/`context_size` 五参） |
+| ⑩ 返回 | 同上 · `create_embedding` `+21` | `Some(Arc::new(EmbeddingServer))` |
+| ⑥ 构造 | `crates/llama-cpp-server/src/lib.rs` · `EmbeddingServer.new` `+0` | 签名（5 参） |
+| ⑥ 构造 | 同上 · `EmbeddingServer.new` `+7` | `LlamaCppSupervisor::new("embedding", ..., true, ..., None, ...)`——`embedding=true` |
+| ⑦ 就绪 | 同上 · `EmbeddingServer.new` `+17` | `server.start().await` |
+| ⑧ 封装 | 同上 · `EmbeddingServer.new` `+19` | `HttpModelConfigBuilder`：`api_endpoint`/`rate_limit`/`kind="llama.cpp/embedding"` |
+| ⑨ 引擎 | 同上 · `EmbeddingServer.new` `+28` | `http_api_bindings::create_embedding(&config).await` |
+| ⑨ 引擎 | 同上 · `EmbeddingServer` `+2` | 字段 `server: LlamaCppSupervisor`（非 Arc，`#[allow(unused)]`） |
+| ⑩ trait | `crates/llama-cpp-server/src/lib.rs` · `impl Embedding` · `embed` `+1` | `self.embedding.embed(prompt).await` 委托 |
+| ⑤ 路径 | `crates/llama-cpp-server/src/lib.rs` · `resolve_model_path` `+0` | 本地目录 → `ggml/` 找入口；注册表 ID → `ModelRegistry` |
+| ⑤ 入口 | 同上 · `resolve_model_path` `+16` | 注册表分支 `registry.get_model_entry_path(name).expect("Model not found")` |
+| ④ spawn | `crates/llama-cpp-server/src/supervisor.rs` · `LlamaCppSupervisor.new` `+0` | 签名（8 参） |
+| ④ spawn | 同上 · `LlamaCppSupervisor.new` `+10` | `find_binary_name()` 找不到即 panic |
+| ④ spawn | 同上 · `LlamaCppSupervisor.new` `+15` | `get_available_port()` |
+| ④ 命令 | 同上 · `LlamaCppSupervisor.new` `+50` | `-m/--cont-batching/--port/-np/--ctx-size` 基础参数 |
+| ④ 命令 | 同上 · `LlamaCppSupervisor.new` `+52` | `num_gpu_layers > 0` 才加 `-ngl` |
+| ④ 命令 | 同上 · `LlamaCppSupervisor.new` `+54` | **`embedding` 为真才加 `--embedding --ubatch-size`**（本函数恒为真，故**会**出现） |
+| ④ 命令 | 同上 · `LlamaCppSupervisor.new` `+57` | `LLAMA_CPP_EMBEDDING_N_UBATCH_SIZE` 覆盖 ubatch，默认 `4096` |
+| ④ 命令 | 同上 · `LlamaCppSupervisor.new` `+60` | `chat_template` 为 `Some` 才加 `--chat-template`（本函数传 `None`，故**不**出现） |
+| ④ 命令 | 同上 · `LlamaCppSupervisor.new` `+63` | `enable_fast_attention` 为真才加 `-fa` |
+| ④ spawn | 同上 · `LlamaCppSupervisor.new` `+69` | `command.spawn()` 失败即 panic |
+| ⑦ 就绪 | 同上 · `LlamaCppSupervisor.start` `+2` | `no_proxy()` 客户端（不走本机代理） |
+| ⑦ 就绪 | 同上 · `LlamaCppSupervisor.start` `+4` | `GET /health`，`.timeout(1s)` |
+| ⑦ 就绪 | 同上 · `LlamaCppSupervisor.start` `+15` | `resp.status().is_success()` 才返回 |
+| 看护 | 同上 · `LlamaCppSupervisor.new` `+85` | `process.wait()` 等待子进程退出 |
+| 看护 | 同上 · `LlamaCppSupervisor.new` `+106` | `retry_count >= 5 && elapsed < 60s` → `exit(1)` |
+| 释放 | `crates/llama-cpp-server/src/supervisor.rs` · `impl Drop` · `drop` `+0` | `handle.abort()`；`kill_on_drop` 连带杀子进程 |
+
+### 2.3.7 引用计数：向量进程只有一个持有者
+
+`EmbeddingServer` 的 `server` 字段是**非 `Arc` 的 `LlamaCppSupervisor` 值**（`crates/llama-cpp-server/src/lib.rs` · `EmbeddingServer` `+2`），不像 §2.4 那样把 `Arc` clone 分给两个接口。所以：
+
+- 向量进程的引用计数**恒为 1**，不存在「最后一个持有者」的问题——`EmbeddingServer` drop 时直接 drop `server` → `Drop` 触发 `handle.abort()`。
+- 与 §2.4 的差别：§2.4 的单模型共享分支会把一个 `Arc` 拆给补全与对话两个流（计数 2）；向量侧只有一个流（`Embedding`），计数 1。
+
+### 2.3.8 失败口径（按发生顺序）
+
+| 序 | 触发点 | 失败形态 | 关键差别 |
+|---|---|---|---|
+| 1 | ① 开关没开 | **不失败**，`return None` | 静默；上层 `code`/`docsearch` 为 `None`，MCP `semantic_search` 不挂 |
+| 2 | ⑤ 模型入口查不到 | `panic: Model not found` | 发生在起进程之前 |
+| 3 | ⑥ 二进制找不到 | `panic: Failed to locate llama-server binary` | 安装不完整或没带 `binary` feature |
+| 4 | ⑥ 端口区间全占 | `panic: Failed to find available port` | `30888..40000` 全占 |
+| 5 | ⑥ spawn 失败 | `panic: Failed to start llama-server <embedding>` | 二进制存在但不可执行 |
+| 6 | ⑦ 就绪轮询永不返回 2xx | **不 panic**，无限重试 | 子进程反复崩 → 看护循环 5 次/60s → `exit(1)` |
+
+> **与 §2.4 失败口径最大的不同**：向量链**没有**「模板缺失」这类失败（2.3.1 第 4 点）——`EmbeddingServer::new` 不传 `chat_template`，`create_embedding` 也不校验 `prompt_template`。向量化不需要模板，所以「向量进程起不来」只可能是开关/入口/二进制/端口/spawn/健康六类原因之一。
+
+### 2.3.9 一次真实配置走一遍
+
+设 `config.toml` 里 `[model] embedding = { model = "Nomic-Embed-Text" }`（默认值即 `Nomic-Embed-Text`），且 `TABBY_EMBEDDING_ENABLED=yes`：
+
+| 步骤 | 发生了什么 | 可观察结果 |
+|---|---|---|
+| ① | `is_embedding_service_enabled()` 为真 | 进入向量装配 |
+| ③ | `config.model.embedding` 是 `ModelConfig::Local` | 走本地进程分支 |
+| ⑤ | `resolve_model_path` 落到 `<TABBY_ROOT>/model/Nomic-Embed-Text/ggml/model-00001-of-00001.gguf` | 无失败输出 |
+| ⑥ ⑦ | 起 `embedding` 进程，命令行含 `-m ... --embedding --ubatch-size 4096 --cont-batching --port 30888 -np 1 --ctx-size 4096 -ngl 9999`；阻塞等 `/health` | 日志 `Waiting for llama-server <embedding> to start...` → `llama-server <embedding> started successfully` |
+| ⑧ ⑨ | 拼 `kind=llama.cpp/embedding` 的 `HttpModelConfig`，交给 `http_api_bindings::create_embedding` | — |
+| ⑩ | `serve::main` 得 `Some(Arc<dyn Embedding>)`，据此建 `code`/`docsearch`/`index_reader_provider` | MCP `semantic_search` 可调用 |
+
+**反例（开关没开）**：`TABBY_EMBEDDING_ENABLED` 未设或非 `yes`。`serve::main` 里 `embedding` 直接是 `None`，`code`/`docsearch` 全为 `None`，`/mcp/*` 的 `semantic_search` 不挂——启动日志有 `warn "Embedding service is disabled..."`。
+
+### 2.3.10 易错点与边界
+
+1. **开关值必须精确 `yes`**：`TABBY_EMBEDDING_ENABLED=1`、`=true`、`=Yes` 都不算开（`filter(|x| x == "yes")`）。写错大小写或值会导致「配置了模型却不生效」。
+2. **`embedding=true` 是命令行唯一差异**：补全/对话进程不带 `--embedding`。所以判断「这个 llama-server 是向量进程」看命令行有没有 `--embedding` 即可。
+3. **向量进程不需要模板**：`chat_template=None` 且无模板校验——不要拿补全/对话的「缺模板 panic」经验来套向量。
+4. **`EmbeddingServer.server` 非 Arc**：与补全/对话的 `Arc<LlamaCppSupervisor>` 不同，向量侧没有共享，drop 即 abort。别在文档里写「向量进程引用计数 2」。
+5. **`ubatch-size` 与 `max_input_length` 的关系**：`EmbeddingConfig.max_input_length` 默认 5120 字符（`default_embedding_max_input_length`），`--ubatch-size` 默认 4096 token——这是两个不同维度的上限，别混为一谈；超长输入由 EE 层 `clip_prompt` 截断（`ee/tabby-webserver/src/service/embedding.rs` · `embed` `+1`）。
+6. **健康检查同样绕过代理**：`start()` 用 `no_proxy()` 客户端，`HTTP_PROXY` 指向上游会让 `/health` 永远失败。
+
+---
+
+## 2.4 `create_completion_and_chat` 详解：一个函数把 llama-server 真正起起来
 
 **小结**（本节只讲这一个函数，讲够为止）：
 
@@ -375,7 +564,7 @@ flowchart TD
 
 > **与 §2.2 的关系**：§2.2 的 ⑪⑫⑬⑭ 四步就是本函数内部的 5 个动作在整条链上的投影。本节把这 5 个动作**函数级**摊开：每个字段从哪来、每个参数怎么变成 llama-server 的命令行、每条分支的可见结果是什么。§2.2 回答「启动会起几个进程」，本节回答「为什么是这几个、以及每一步失败会长什么样」。
 
-### 2.3.1 函数签名与它在链路上的位置
+### 2.4.1 函数签名与它在链路上的位置
 
 | 项 | 内容 |
 |---|---|
@@ -383,13 +572,31 @@ flowchart TD
 | 输入 | `completion_model: &LocalModelConfig`、`chat_model: &LocalModelConfig`（两个**引用**，不消费配置） |
 | 输出 | `(Arc<dyn CompletionStream>, PromptInfo, Arc<dyn ChatCompletionStream>)` —— 三元组 |
 | 异步 | `async fn`，`await` 点 4 处（两次解析模型路径、两次取模板信息、起进程、封装两次） |
-| 上游调用者（唯一） | `load_completion_and_chat`（`crates/tabby/src/services/model/mod.rs` · `load_completion_and_chat` `+12`），**只在两槽都是 `Local` 时**调用它 |
+| 上游调用者（唯一） | `load_completion_and_chat`（`crates/tabby/src/services/model/mod.rs` · `load_completion_and_chat` `+11`），**只在两槽都是 `Local` 时**调用它 |
 | 再上一层 | `load_code_generation_and_chat`（`crates/tabby/src/services/model/mod.rs` · `load_code_generation_and_chat` `+10`）→ `create_completion_service_and_chat`（`crates/tabby/src/services/completion.rs` · `create_completion_service_and_chat` `+11`）→ `serve::main`（`crates/tabby/src/serve.rs` · `main` `+60`） |
-| 谁不进这个函数 | `ModelConfig::Http` 槽：走 `http_api_bindings::create` / `create_chat`（`crates/tabby/src/services/model/mod.rs` · `load_completion_and_chat` `+19`、`+41`），**一个二进制都不起** |
+| 谁不进这个函数 | `ModelConfig::Http` 槽：走 `http_api_bindings::create` / `create_chat`（`crates/tabby/src/services/model/mod.rs` · `load_completion_and_chat` `+18`、`+41`），**一个二进制都不起** |
 
 **前置条件（进函数之前必须已经成立）**：两份 `LocalModelConfig` 的 `model_id` 所指权重**已经在磁盘上**（`download_model_if_needed` 跑完了），否则 `resolve_model_path` 会 `expect("Model not found")` panic。函数本身**不负责下载**。
 
-### 2.3.2 A 段 · 函数内部主流程图
+### 2.4.2 全链路函数调用过程（从 `serve::main` 到子进程就绪）
+
+> 这条链与 §2.3 的向量链**完全独立**，只在 `serve::main` 这一层分叉。表内步骤按实际执行顺序编号；补全/对话任一槽为 `Http` 时走 per-slot 分支（见第 ⑦ 步），**该槽一个二进制都不起**。
+
+| 步 | 调用者（文件 · 符号 +偏移） | 被调者（文件 · 符号 +偏移） | 这一步在代码里是什么 | 失败表现 |
+|---|---|---|---|---|
+| ① | `crates/tabby/src/serve.rs` · `main` `+60` | `crates/tabby/src/services/completion.rs` · `create_completion_service_and_chat` `+0` | `create_completion_service_and_chat(&config.completion, code, logger, model.completion, model.chat).await` | — |
+| ② | `crates/tabby/src/services/completion.rs` · `create_completion_service_and_chat` `+12` | `crates/tabby/src/services/model/mod.rs` · `load_code_generation_and_chat` `+0` | `load_code_generation_and_chat(completion, chat).await` 取「补全生成流 + prompt 信息 + 对话流」 | — |
+| ③ | `crates/tabby/src/services/model/mod.rs` · `load_code_generation_and_chat` `+9` | `crates/tabby/src/services/model/mod.rs` · `load_completion_and_chat` `+0` | `load_completion_and_chat(completion, chat).await` | — |
+| ④ | `crates/tabby/src/services/model/mod.rs` · `load_completion_and_chat` `+8` | — |   `match (completion, chat)` 选路：**两槽都 `Local`** 才走 ⑤ | 任一槽 `None`/`Http` → 走 per-slot 分支（第 ⑦ 步），不进本函数 |
+| ⑤ | `crates/tabby/src/services/model/mod.rs` · `load_completion_and_chat` `+11` | `crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+0` | `create_completion_and_chat(&completion, &chat).await` —— **唯一的 spawn 点** | 见 §2.4.9 |
+| ⑥ | `crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+18` | `crates/llama-cpp-server/src/supervisor.rs` · `LlamaCppSupervisor.new` `+0` | `Arc::new(LlamaCppSupervisor::new("chat", ...))` 构造看护器（内部拼命令 + `spawn`） | 二进制找不到 / 端口全占 / spawn 失败 → 三处 panic |
+| ⑥ | `crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+28` | `crates/llama-cpp-server/src/supervisor.rs` · `LlamaCppSupervisor.start` `+0` | `server.start().await` 阻塞等 `/health` 2xx | 永不 2xx → 看护循环 5 次/60s → `exit(1)` |
+| ⑦ | `crates/tabby/src/services/model/mod.rs` · `load_completion_and_chat` `+18`、`+41` | `crates/http-api-bindings/src/completion/mod.rs` · `create` `+0` / `crates/http-api-bindings/src/chat/mod.rs` · `create` `+0` | **per-slot 分支**：单槽 `Local` 走 `create_completion`/`create_chat_completion`，单槽 `Http` 走 `http_api_bindings::create`/`create_chat`，**不起子进程** | 外部 API 失败 → 由调用方处理 |
+| ⑧ | `crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+45` | — | 返回 `(Arc<dyn CompletionStream>, PromptInfo, Arc<dyn ChatCompletionStream>)` | — |
+
+> **与 §2.3.2 的对照**：两条链在 `serve::main` 的 `create_completion_service_and_chat` 与 `embedding::create` 处**同时**开始各自装配。向量链 ⑤ 之后只起**一个**进程（名字固定 `embedding`）；补全/对话链 ⑥ 之后按「两配置是否全等」起 **1 个或 2 个**进程（名字 `chat` / `completion`）。向量链的 `serve::main` 入口是 `main` `+16`（`embedding::create`），补全/对话链入口是 `main` `+60`——**向量装配在源码里先出现**，所以本机端口顺序是向量最先、对话其次、补全最后（仅双模型时）。（`serve::main` 指 `crates/tabby/src/serve.rs` 的 `main`，`+16`/`+60` 是对它的行偏移。）
+
+### 2.4.3 A 段 · 函数内部主流程图
 
 > 第一行写「谁发起了什么」：`load_completion_and_chat` 在判定「两槽都是 Local」之后，把两份配置交给本函数。其余一行一步，分支与结局全部画出。
 
@@ -417,7 +624,7 @@ flowchart TD
     S8b -.-> SUB
 ```
 
-### 2.3.3 B 段 · 逐步白话讲解
+### 2.4.4 B 段 · 逐步白话讲解
 
 **① 先把对话模型的「模型 ID」翻译成磁盘上的权重入口文件**。模型 ID 有两种形态：一个已存在的本地目录（走 `<目录>/ggml/` 下找分片入口），或一个注册表 ID（走模型注册表查）。分片模型只认 `model-00001-of-` 开头那个文件作为入口——llama-server 需要的是一个明确文件路径，不是一个目录。查不到就直接崩，这是本函数第一处硬失败，而且发生在任何子进程启动之前。
 
@@ -435,7 +642,7 @@ flowchart TD
 
 **⑨⑩ 收尾**：把补全引擎同样封装成 `CompletionServer`，然后连同补全的 prompt 信息、对话流一起返回三元组。注意返回的补全 prompt 信息是**整个函数只有这一份对外输出**，上层拿它去构造补全服务。
 
-### 2.3.4 C 段 · 步骤 ↔ 源码锚点
+### 2.4.5 C 段 · 步骤 ↔ 源码锚点
 
 > 本节所有代码位置只在这张表出现。偏移 = 符号定义行 + 数字。
 
@@ -499,7 +706,7 @@ flowchart TD
 | 可读原因 | 同上 · `analyze_error_message` `+11` | x86 且无 AVX2 → 建议去 llama.cpp releases 下兼容二进制 |
 | 释放 | `crates/llama-cpp-server/src/supervisor.rs` · `impl Drop` · `drop` `+0` | `handle.abort()`；`kill_on_drop` 连带杀子进程 |
 
-### 2.3.5 六个配置字段怎么变成 llama-server 命令行
+### 2.4.6 六个配置字段怎么变成 llama-server 命令行
 
 `LocalModelConfig`（`crates/tabby-common/src/config.rs` · `LocalModelConfig` `+0`）共 6 个字段，`#[derive(..., PartialEq)]` 决定了它就是⑦的判定依据。逐字段去向如下——这张表回答「我改了配置里的哪个值，llama-server 会看到什么变化」：
 
@@ -519,7 +726,7 @@ flowchart TD
 
 另外两个字段不进这张表，因为它们不是配置字段而是**硬编码**：`name`（本函数里写死 `"chat"`；补全另起时写死 `"completion"`）与 `embedding`（本函数两处都传 `false`；只有向量槽 `create_embedding` 传 `true`）。`name` 只用于日志与端口归属，不影响行为；`embedding` 决定 `--embedding` + `--ubatch-size` 是否出现。
 
-### 2.3.6 进程数量与返回值的完整矩阵
+### 2.4.7 进程数量与返回值的完整矩阵
 
 | 补全槽 | 对话槽 | 是否进本函数 | llama-server 进程数 | 名字 | 返回三元组 |
 |---|---|---|---|---|---|
@@ -532,7 +739,7 @@ flowchart TD
 
 > 注意第一行的**同端口**结论：两配置全等时，补全流与对话流的 `api_endpoint` 是同一个 `http://127.0.0.1:<同一端口>`，只是 `kind` 标记不同（`llama.cpp/completion` vs `openai/chat`）。同一个 llama-server 因此同时对外提供补全与对话两类接口。
 
-### 2.3.7 引用计数：为什么「最后一个持有者」才停进程
+### 2.4.8 引用计数：为什么「最后一个持有者」才停进程
 
 `LlamaCppSupervisor` 实例被 `Arc` 包住，④构造时 `Arc::new(...)` 记 1 次；⑥ 封装对话流时 `server.clone()` 记 2 次；⑧-a 共享分支把**原 `Arc` 移动**进 `CompletionServer`（仍是 2 次，不是 3 次——`clone` 之后那次是 `move`）。两条路径的终态不同：
 
@@ -543,7 +750,7 @@ flowchart TD
 
 **为什么这样设计**：单模型配置下补全侧只是多持了一份引用，`Drop` 触发 `handle.abort()`、`kill_on_drop` 杀子进程的路径只走一次；双模型配置下两个进程生命周期完全独立，互不影响。这条机制解释了 §2.2.5 的「最后一个持有者才真正停进程」，也解释了为什么**关停顺序无所谓**——无论先丢谁，最后一个丢的那一刻才真正停。
 
-### 2.3.8 失败口径（按发生顺序）
+### 2.4.9 失败口径（按发生顺序）
 
 | 序 | 触发点 | 失败形态 | 关键差别 |
 |---|---|---|---|
@@ -559,7 +766,7 @@ flowchart TD
 
 > **序 8 与序 9 是两处最容易被误判的地方**：序 8 看起来像「启动卡死」，实际是健康检查永远过不了（常见于模型加载失败、显存不足，子进程在崩、看护循环在重启）；序 9 的失败发生在链的中段，日志里会有两个名字不同的 `llama-server` 条目，别当成同一个进程的问题。
 
-### 2.3.9 一次真实配置走一遍
+### 2.4.10 一次真实配置走一遍
 
 设 `config.toml` 里补全与对话都填 `Qwen2.5-Coder-1.5B-Instruct`，其余字段都用默认值（即 `parallelism=4`、`num_gpu_layers=9999`、`enable_fast_attention=None`、`context_size=4096`、`additional_stop_words=None`）：
 
@@ -574,7 +781,7 @@ flowchart TD
 
 **反例（把 `context_size` 改成不同值）**：补全写 `8192`、对话写 `4096`。其余字段全等。此时 ⑦ 判定为**假**，走 ⑧-b：先起 `chat`（`--ctx-size 4096`，占 `30888`），再起 `completion`（`--ctx-size 8192`，占 `30889`）。两个进程各按各的上下文窗口跑，显存占用约为单进程的 2 倍——这是「同名模型却起了两个 llama-server」最常见的原因。
 
-### 2.3.10 易错点与边界
+### 2.4.11 易错点与边界
 
 1. **⑦ 比的是字段值，不是模型名**：同名模型 + 任一字段不同 → 2 个进程。判断「为什么起了两个」先比配置字段，别先怀疑模型下载。
 2. **② 的 panic 在起进程之前，⑨ 的失败在起进程之后**：前者的报错干净利落；后者会出现「对话进程已就绪、补全起不来」的半就绪态。
