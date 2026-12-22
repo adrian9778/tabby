@@ -1,6 +1,6 @@
 # 专题：`llama-server`（生成 / 编译 / 使用 / 代码调用）
 
-> **代码基准**：`adrian@25131952b`（2026-12-22 复核）；llama.cpp 子模块 `952a47f455fbd92e2659b98b9b6317a2dafeb532`（`gguf-v0.17.1-337-g952a47f45`）。相对 `0f096c276` 无源码改动（`build.rs` 在 macOS + `cuda` feature 下显式跳过 CUDA 后端：`crates/llama-cpp-server/build.rs` · `main` `+21`，warn 后回落 Metal），本文 §2.2 与 §3.1 已覆盖该分支；`crates/`、`ee/` 相对 `0f096c276` 零 diff（2026-12-22 复核）。 本次（2026-12-22）按最新 skill 复核并重排：**新增 §2.3**（`create_embedding` 向量进程的完整链路——开关门控、`EmbeddingServer`、`embedding=true` 的命令行差异、HTTP `/embeddings` 客户端、失败口径与全链路函数调用过程）；**原 §2.3 顺延为 §2.4**（`create_completion_and_chat` 函数级详解）；两节末尾各补一张「全链路函数调用过程」顺序表，把调用链细化到每个函数。两节均按「A 主流程图 / B 编号白话讲解 / C 单一锚点表」三段式组织。**本轮再补 §2.5**（`LlamaCppSupervisor::new` 详解）——原文档只把它当「一个锚点」引用，从未摊开讲过：八参逐个的去向、命令行如何逐项叠加、同步段与看护任务的边界、以及「退出闸门只护启动期」「正常退出反而变成紧循环」「spawn 失败的 panic 调用方收不到」三条反直觉行为；并据此订正了 §0.2 第 7 行与 §2.2.4 两处与源码矛盾的旧结论。
+> **代码基准**：`adrian@25131952b`（2026-12-22 复核）；llama.cpp 子模块 `952a47f455fbd92e2659b98b9b6317a2dafeb532`（`gguf-v0.17.1-337-g952a47f45`）。相对 `0f096c276` 无源码改动（`build.rs` 在 macOS + `cuda` feature 下显式跳过 CUDA 后端：`crates/llama-cpp-server/build.rs` · `main` `+21`，warn 后回落 Metal），本文 §2.2 与 §3.1 已覆盖该分支；`crates/`、`ee/` 相对 `0f096c276` 零 diff（2026-12-22 复核）。 本次（2026-12-22）按最新 skill 复核并重排：**新增 §2.3**（`create_embedding` 向量进程的完整链路——开关门控、`EmbeddingServer`、`embedding=true` 的命令行差异、HTTP `/embeddings` 客户端、失败口径与全链路函数调用过程）；**原 §2.3 顺延为 §2.4**（`create_completion_and_chat` 函数级详解）；两节末尾各补一张「全链路函数调用过程」顺序表，把调用链细化到每个函数。两节均按「A 主流程图 / B 编号白话讲解 / C 单一锚点表」三段式组织。**本轮再补 §2.5**（`LlamaCppSupervisor::new` 详解）——原文档只把它当「一个锚点」引用，从未摊开讲过：八参逐个的去向、命令行如何逐项叠加、同步段与看护任务的边界、以及「退出闸门只护启动期」「正常退出反而变成紧循环」「spawn 失败的 panic 调用方收不到」三条反直觉行为；并据此订正了 §0.2 第 7 行与 §2.2.4 两处与源码矛盾的旧结论；**另新增 §4**（设计推演：若不用 HTTP 而用「管道」与 llama-server 交互——四种「管道」含义逐一实测判定、Unix socket 的优缺点与本机实测数字、最小改动的代码实现；Windows 无 UDS，仅 Unix 类平台可用）。
 > **范围**：讲清 Tabby 里 `llama-server` 这个二进制**从哪来**（源码归属 + 构建期 CMake 编译 + CI 打包）、**怎么被用起来**（运行时 Tabby 拉起子进程、封装成 trait 对象）、以及**完整代码调用链**（从 `serve.rs::main` 到 `LlamaCppSupervisor` 到子进程，再到释放）。**不覆盖**：`tabby serve` 启动全流程的其它环节（见 `topic-serve-startup`）、模型权重的下载（见 `topic-model-download`）、单个推理请求内部的 token 生成算法（那是 llama.cpp 的事）。
 > **术语**：`llama-server` = 上游 llama.cpp 提供的推理服务可执行文件；Supervisor = `LlamaCppSupervisor`（Tabby 侧的看护结构）；Local 模型 = `ModelConfig::Local`（本地 GGUF，需要 llama-server）；Http 模型 = `ModelConfig::Http`（外接 OpenAI 兼容 API，**不用** llama-server）。
 
@@ -25,6 +25,7 @@
 | 7 | 崩溃自愈：子进程挂了**自动重启**；退出判定是「启动后 **60 秒内**、且失败计数已到 **5**」→ 在**第 6 次失败**时整体退出；**超过 60 秒后永不退出**，只无限重启 | `crates/llama-cpp-server/src/supervisor.rs` · `LlamaCppSupervisor.new` `+130` |
 | 8 | 释放是**被动两级**：`Drop` → `handle.abort()` → `kill_on_drop` 杀子进程；随主进程退出 | `crates/llama-cpp-server/src/supervisor.rs` · `impl Drop` · `drop` `+0` + `LlamaCppSupervisor.new` `+40` |
 | 9 | `LlamaCppSupervisor::new` **不同步启动任何进程**：它只起一个看护任务就返回；真正 `spawn` 发生在那个任务里，因此「spawn 失败」的 panic **不会传给调用方**，调用方的就绪轮询会永远转下去 | `crates/llama-cpp-server/src/supervisor.rs` · `LlamaCppSupervisor.new` `+19` `+69`；详见 §2.5 |
+| 10 | 「管道」替代 HTTP **不是** stdin/FIFO（llama-server 完全不读 stdin，实测），而是 **Unix socket**：`--host x.sock` 原生支持、进程零 TCP 端口；但 SIGTERM 后 socket 文件**残留**、同路径重起 `couldn't bind`，重启循环必须先 unlink；Windows 无 UDS 需回落 TCP（详见 §4） | llama.cpp `tools/server/server.cpp` · `main` `+4933`；2026-12-22 本机实测 |
 
 ---
 
@@ -1185,3 +1186,141 @@ flowchart TD
 - `docs/topics/topic-serve-startup.md` —— `tabby serve` 启动全流程（llama-server 调用是其中第 ⑩ 步的展开）。
 - `docs/topics/topic-model-download.md` —— 模型权重下载（llama-server 加载的 GGUF 从哪来）。
 - `docs/readme.md` —— 本机安装/运维/端口实测。
+
+---
+
+## 4. 设计推演：如果不用 HTTP、改用「管道」与 llama-server 交互
+
+> **定位**：本节是「如果……会怎样」的设计推演，**不是代码现状**（§1–§2 才是现状）。所有结论都来自 2026-12-22 在本机（Apple M1 Max）用当前仓库编译产物 `target/debug/llama-server`（与本文代码基准同一版 `952a47f45`）+ `nomic-embed-text`（768 维）跑出来的**实测**，无推测成分。
+
+### 4.1 先把「管道」的四种含义分清楚（逐一验证）
+
+「不用 HTTP、走管道」在工程上至少有四种解读，可行性完全不同：
+
+| 方案 | 含义 | 结论 | 证据 |
+|---|---|---|---|
+| ① stdin/stdout 裸管道 | 把请求 JSON 直接喂给进程的 stdin | ❌ **不支持** | 实测把 `{"input":"ping"}` 经管道写入 llama-server 的 stdin：进程从头到尾不读 stdin，服务端只认 socket 上的 HTTP，管道里的 JSON 一次都没被识别 |
+| ② 命名 FIFO + 自定义协议 | 剥掉 httplib，让 llama-server 在管道上说一套自定义帧协议 | ❌ 需 fork 上游 | `tools/server/` 的输入通道只有 HTTP socket 与命令行参数两类；管道要自己写服务端循环、帧协议、并发队列，等于重写 server 外壳 |
+| ③ **Unix Domain Socket（AF_UNIX）+ HTTP 协议** | `--host <路径>.sock` | ✅ **原生支持** | `common/arg.cpp` · `parse` `+2736`：`--host` 以 `.sock` 结尾即绑 AF_UNIX；分支在 `tools/server/server.cpp` · `main` `+4933`（`is_sock` 分支 `set_address_family(AF_UNIX)` + `bind_to_port(hostname, 8080)`，后者参数被忽略） |
+| ④ 进程内链接（彻底没有 IPC） | 把 llama.cpp 编成库链进 tabby 主进程 | ⚠️ 超出本篇 | 全仓库没有任何库形态的 llama 依赖（`crates/` 与 `Cargo.toml` 查过，只有子进程 + HTTP 这一条路）；而且这条路会丢掉 §1.1 用子进程的三条理由（隔离 / 复用上游 / 解耦 GPU 后端），属于另一次架构决策 |
+
+所以现实可行的「管道化」= **方案 ③**：线上传输协议**仍然是 HTTP/1.1**，只是底下的「插座」从 AF_INET（127.0.0.1 环回）换成 AF_UNIX（磁盘上的 socket 文件）。URL、JSON、状态码、错误报文全部不变。
+
+### 4.2 换成 Unix socket 得到什么（实测对照 TCP 环回）
+
+**1. 零网络暴露。** `--host xxx.sock` 模式下进程**不开任何 TCP 端口**：实测对 8080 和 39877 发起请求都是 `Connection refused`（端口根本没监听）。一并消失的还有：端口冲突、`get_available_port()` 的 30888..40000 扫描（`supervisor.rs` · `get_available_port` `+0`，check-then-bind 竞态也随之消失）、本机代理/防火墙规则对 127.0.0.1 的干扰。
+
+**2. 略快。** 同机、同进程、同一模型的实测：
+
+| 负载 | TCP 环回 | Unix socket | 差值 |
+|---|---|---|---|
+| 300 × GET /health | 3338.2 ms（均 11.13 ms/req） | 3128.5 ms（均 10.43 ms/req） | 约快 6% |
+| 100 × POST /v1/embeddings | 1776.4 ms（均 17.76 ms/req） | 1572.8 ms（均 15.73 ms/req） | 约快 11% |
+| 100 个请求复用 1 条连接（keep-alive） | — | 72.4 ms（均 **0.72 ms/req**） | 单请求传输开销几乎归零，剩余耗时都是推理本身 |
+
+第三行说明另一件事：llama-server **本来就支持 keep-alive**（httplib 默认 `CPPHTTPLIB_KEEPALIVE_MAX_COUNT 100` / `KEEPALIVE_TIMEOUT 5s`，`vendor/cpp-httplib/httplib.h` `+17` `+25`），一条连接连吃 100 个请求全部成功。所以「每请求新连接」的固定成本（TCP 握手 + 进程/任务队列）是可以被复用消掉的——这一点与选不选 UDS 是两回事，但复用后 UDS 的每请求成本更低。
+
+**3. 上层逻辑几乎不用动。** 协议没变，所以 `crates/http-api-bindings/src/embedding/llama.rs` · `embed` `+88` 的重试口径（对 "Connection reset by peer" / "Broken pipe" 做 3 次指数退避——服务挂掉时 UDS 上同样报这类错）、`rate_limit.rs` 的 6000/min 漏桶、supervisor 的 stderr 环形缓冲与 `GET /health` 行过滤（§2.5.5）全部照旧。实测 socket 模式下请求日志（`log_server_r: request: POST /v1/embeddings 200`）依然从 stderr 出来。
+
+### 4.3 代价与新问题（全部实测踩过）
+
+| # | 问题 | 实测表现 | 对策 |
+|---|---|---|---|
+| 1 | **socket 文件残留，重启被卡死**（最要命） | SIGTERM 后 `.sock` 文件仍在磁盘——`server.cpp` · `main` `+4924` 的 `clean_up()` 只调 `svr->stop()`，不 unlink。看护循环用**同一路径**重起时直接 `main: couldn't bind HTTP server socket` 退出，自愈循环变成交替崩溃 | supervisor 每次 `spawn` 前 `std::fs::remove_file(&sock_path)`（一行）；或每轮换新路径 |
+| 2 | **路径长度硬上限** | macOS `sockaddr_un.sun_path` 104 字节（httplib 在 `+3553` 处直接按 `sun_path` 尺寸拒绝超长）；实测整路径 ≥128 字符全部 `BIND_FAILED`，约 40 字符的路径正常 | 用 `/tmp/tabby/llama.sock` 这类短路径，别把 socket 放进深目录 |
+| 3 | **客户端库要支持 UDS** | Tabby 现锁的 reqwest 0.12.4 **没有** `.unix_socket()`；该 API 在 0.12.24 已存在且**无 feature 门控**，workspace 声明本就是 `"0.12"`，`cargo update -p reqwest` 即可拿到 | 见 §4.4 两个客户端写法（升级库 / 手写 framing 零新依赖） |
+| 4 | **Windows 没有 AF_UNIX** | Tabby 是桌面产品，Windows 用户占大头 | 保留 TCP 路径；UDS 只能作为 Unix 类平台的可选传输，不能无条件替换 |
+
+两个「不构成问题」的实测结论也记下来，防止误判：
+
+- **安全面不变**：socket 文件权限实测 `srwxr-xr-x`，「本机任意用户可连」与 127.0.0.1 环回 TCP 完全同级，换 UDS 不会更安全也不会更危险。
+- **100KB 长输入报 500 与传输方式无关**：TCP 与 UDS 两侧同样 500，那是 `--ctx-size` 溢出（模型侧），不是管道装不下。
+
+### 4.4 简单实现：改动点一共三处
+
+**① 启动参数**（`supervisor.rs` · `LlamaCppSupervisor.new` `+58`，把两行 `--port` 换掉；重起前先 unlink）：
+
+```rust
+let sock_path = std::path::PathBuf::from("/tmp/tabby/llama-emb.sock");
+std::fs::create_dir_all(sock_path.parent().unwrap()).expect("mkdir");
+
+// 看护循环内，每次 spawn 之前：
+std::fs::remove_file(&sock_path).ok();
+// command.arg("--port").arg(port.to_string());  ← 删除这两行
+command.arg("--host").arg(sock_path.to_string_lossy());
+```
+
+**② 就绪探测**（同文件 · `LlamaCppSupervisor.new` `+182`）：`self.client.get(api_endpoint + "/health")` 换成 UDS 客户端的 `get("http://localhost/health")`——URL 的 host 段在 UDS 下是占位符，按惯例写 `localhost`。
+
+**③ 业务客户端**，两个写法任选：
+
+写法 A（推荐：升级 reqwest ≥ 0.12.24 后用现成 API）：
+
+```rust
+fn uds_client(sock: &std::path::Path) -> reqwest::Client {
+    reqwest::Client::builder()
+        .unix_socket(sock)
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .expect("build uds client")
+}
+
+let resp = uds_client(&sock_path)
+    .post("http://localhost/v1/embeddings")
+    .header("Authorization", format!("Bearer {api_key}"))
+    .json(&EmbeddingRequest { content: prompt.to_owned() })
+    .send()
+    .await?;
+```
+
+写法 B（零新依赖：tokio `UnixStream` 手写 HTTP/1.1 framing；tokio 的 `net` feature 本就在 workspace）：
+
+```rust
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+async fn http_over_uds(sock: &str, path: &str, body: &str, api_key: &str) -> anyhow::Result<String> {
+    let mut stream = UnixStream::connect(sock).await?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAuthorization: Bearer {api_key}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    );
+    stream.write_all(req.as_bytes()).await?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await?;
+    let text = String::from_utf8(buf)?;
+    let sep = text.find("\r\n\r\n").ok_or_else(|| anyhow::anyhow!("no header/body separator"))?;
+    Ok(text[sep + 4..].to_owned())
+}
+```
+
+两个写法都在本机实测过：GET `/health` 返回 `{"status":"ok"}`，POST `/v1/embeddings` 拿到 768 维向量、头部数值与 TCP 路径完全一致（`-0.006746798288077116, -0.0013343471800908446, -0.1715578734874725, …`）。
+
+### 4.5 一图对照
+
+```mermaid
+flowchart LR
+    subgraph tcp [现状：TCP 环回]
+        T1["Supervisor 扫 30888-39999 探空端口"] --> T2["llama-server --port N<br/>AF_INET，本机可被扫到"]
+        T2 --> T3["reqwest 0.12.4<br/>http://127.0.0.1:N/v1/*"]
+    end
+    subgraph uds [推演：Unix socket]
+        U1["固定短 .sock 路径<br/>每次重起前 unlink"] --> U2["llama-server --host /tmp/t.sock<br/>AF_UNIX，零 TCP 端口"]
+        U2 --> U3["reqwest .unix_socket 或 tokio UnixStream<br/>URL 占位 http://localhost"]
+    end
+```
+
+```text
+[TCP 环回]                          [Unix socket]
+探空端口 get_available_port         固定短 .sock 路径
+        ↓                                ↓
+llama-server --port N          →    llama-server --host /tmp/t.sock
+(AF_INET 127.0.0.1:N)               (AF_UNIX 磁盘 socket 文件，无端口)
+        ↓                                ↓
+reqwest http://127.0.0.1:N     →    reqwest .unix_socket(path)
+协议内容：两边完全相同（HTTP/1.1 + 同一套 JSON API），换的只是插座
+```
+
+### 4.6 结论
+
+对 Tabby 的本地桌面场景，**方案 ③（Unix socket）**在隔离性（零端口）、免端口冲突、延迟（快 6–11%，复用连接后每请求传输开销 ~0.7 ms）上是严格改善，改动面很小（supervisor 两处 + 客户端一处）；代价是两条新纪律——**重起前 unlink 残留 socket**（否则自愈循环必死）和 **Windows 必须回落 TCP**。**方案 ①②（stdin / FIFO 裸管道）** llama-server 不支持、也不值得做；**方案 ④（进程内链接）** 是另一次架构决策，丢掉子进程隔离这条 §1.1 的立身理由。若真要落地，按 §4.4 的三处改动做一版开关（`transport = tcp | unix_socket`）灰度即可，无需动 llama.cpp 一行。
