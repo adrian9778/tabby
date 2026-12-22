@@ -25,7 +25,7 @@
 | 7 | 崩溃自愈：子进程挂了**自动重启**；退出判定是「启动后 **60 秒内**、且失败计数已到 **5**」→ 在**第 6 次失败**时整体退出；**超过 60 秒后永不退出**，只无限重启 | `crates/llama-cpp-server/src/supervisor.rs` · `LlamaCppSupervisor.new` `+130` |
 | 8 | 释放是**被动两级**：`Drop` → `handle.abort()` → `kill_on_drop` 杀子进程；随主进程退出 | `crates/llama-cpp-server/src/supervisor.rs` · `impl Drop` · `drop` `+0` + `LlamaCppSupervisor.new` `+40` |
 | 9 | `LlamaCppSupervisor::new` **不同步启动任何进程**：它只起一个看护任务就返回；真正 `spawn` 发生在那个任务里，因此「spawn 失败」的 panic **不会传给调用方**，调用方的就绪轮询会永远转下去 | `crates/llama-cpp-server/src/supervisor.rs` · `LlamaCppSupervisor.new` `+19` `+69`；详见 §2.5 |
-| 10 | 「管道」替代 HTTP **不是** stdin/FIFO（llama-server 完全不读 stdin，实测），而是 **Unix socket**：`--host x.sock` 原生支持、进程零 TCP 端口；但 SIGTERM 后 socket 文件**残留**、同路径重起 `couldn't bind`，重启循环必须先 unlink；Windows 无 UDS 需回落 TCP（详见 §4） | llama.cpp `tools/server/server.cpp` · `main` `+4933`；2026-12-22 本机实测 |
+| 10 | 「管道」替代 HTTP **不是** stdin/FIFO（llama-server 完全不读 stdin，实测），而是 **Unix socket**：`--host x.sock` 原生支持、进程零 TCP 端口；但 SIGTERM 后 socket 文件**残留**、同路径重起 `couldn't bind`，重启循环必须先 unlink；Windows 无 UDS 需回落 TCP（详见 §4） | `crates/llama-cpp-server/llama.cpp/tools/server/server.cpp` · `main` `+1229~+1236`；2026-12-22 本机实测 |
 
 ---
 
@@ -844,7 +844,7 @@ flowchart TD
 1. **它只在入口处同步做两件事**（定位二进制、选空闲端口），其余全部塞进一个 `tokio::spawn` 的看护任务里。所以 `new` **返回得快得离谱**，返回时子进程**大概率还没 spawn**，更不用说加载好模型。这是本函数最反直觉、也最容易误判的一条：`new` 返回 ≠ 进程已起 ≠ 服务可用。
 2. **八个参数分三组**：**三个无条件进命令行**（`model_path`→`-m`、`parallelism`→`-np`、`context_size`→`--ctx-size`）、**四个带开关**（`num_gpu_layers`→`-ngl`（`0` 时消失）、`embedding`→`--embedding --ubatch-size`、`chat_template`→`--chat-template`、`enable_fast_attention`→`-fa`）、**一个是纯标签**（`name` 只进日志，不进命令行）。`name` 是 `&'static str`——不能拼字符串，只能在三个写死的字面量里选（`"chat"` / `"completion"` / `"embedding"`）。
 3. **参数拼装是逐项叠加的**：命令行的最终内容 = **三个恒定参数 + 最多四个条件参数 + 最多一个环境变量参数（`-t`）**。带开关的项在条件不成立时**整段消失**（不是传空值、也不是传默认值）。其中 `-t` 的取值来自**环境变量**而非配置，是唯一一处「配置之外还能改命令行」的口子。
-4. **`stdout` 被丢弃、`stderr` 被接管**：从这一行开始，llama-server 的一切可读信息只能从 stderr 拿；`GET /health` 的行被过滤掉——因为上游会为**每一个**请求往 stderr 打一行 `request: GET /health <ip> <code>`（`server.cpp:3683`），而模型加载期间调用方是**无节流**地探健康检查（§2.5.4），不过滤就会把 100 格的环形队列填满健康检查行、把真正的错误挤掉。
+4. **`stdout` 被丢弃、`stderr` 被接管**：从这一行开始，llama-server 的一切可读信息只能从 stderr 拿；`GET /health` 的行被过滤掉——因为上游会为**每一个**请求往 stderr 打一行 `request: GET /health <ip> <code>`（`crates/llama-cpp-server/llama.cpp/tools/server/server.cpp` · `log_server_request` `+8`，即第 3683 行 `SRV_INF("request: %s %s %s %d\n", ...)`），而模型加载期间调用方是**无节流**地探健康检查（§2.5.4），不过滤就会把 100 格的环形队列填满健康检查行、把真正的错误挤掉。
 5. **看护循环是 `loop` 而不是 `while`**：它没有「退出」分支，只有「继续下一轮」——正常退出也继续，异常退出重启后继续。唯一能让它停下的是 `Drop`（`handle.abort()`）或 `std::process::exit(1)`。
 6. **退出条件是「一次性闸门」，不是滚动窗口**：`retry_count >= 5 && initial_time.elapsed() < 60s`。计数与时间窗都在**进 `new` 那一刻**开始算，所以它保护的是**启动期**；进程稳定跑过 60 秒后再崩，就永远不会触发退出，只会无限重启。这是 §2.2.4 那张表的准确版本。
 7. **失败有两种完全不同的可见形态**：`new` 内部的 panic（二进制找不到、端口全占）会**同步抛给调用方**、直接终止启动；而 `spawn` 失败、健康检查不过、反复崩溃的 panic/`exit(1)` 都发生在**另一个任务里**，调用方只看到「就绪轮询永远转」。
@@ -982,7 +982,7 @@ flowchart TD
 
 反过来也说明：**看到日志里连续出现 `not ready yet`，意味着端口还没起来，而不是模型在加载**。这是一个可以直接用来区分两种「启动慢」的判据。
 
-**上游证据（为什么「503 = 正在加载」这个等式成立）**：vendored 子模块里的启动顺序是**先监听、后加载**——`crates/llama-cpp-server/llama.cpp/tools/server/server.cpp:4939-4960` 先 `bind_to_port`、再起线程 `listen_after_bind()`，然后 `server.cpp:4964` 才开始 `load_model`；状态变量在 `server.cpp:3743` 初始化为 `SERVER_STATE_LOADING_MODEL`，直到 `server.cpp:4976` `state.store(SERVER_STATE_READY)` 才切换。也就是说**从「端口可连」到「ready」之间，整个模型加载期都处在 LOADING_MODEL**。这段时间里 pre-routing 中间件（`server.cpp:3842`）对除 `/models`、`/v1/models`、`/api/tags` 之外的一切路径——**包括 `/health` 自己**——都返回 `ERROR_TYPE_UNAVAILABLE`，而 `format_error_response`（`server.cpp:1127`）把该类型映射成 **HTTP 503**。`handle_health`（`server.cpp:3887`）里的注释「error and loading states are handled by middleware」说的正是这件事：它自己只负责在 ready 后回 `{"status":"ok"}`。
+**上游证据（为什么「503 = 正在加载」这个等式成立）**：vendored 子模块里的启动顺序是**先监听、后加载**——在 `crates/llama-cpp-server/llama.cpp/tools/server/server.cpp` · `main` `+1236~+1257`（第 4939–4960 行）先 `bind_to_port`、再起线程 `listen_after_bind()`，然后同函数 · `main` `+1261`（第 4964 行）才开始 `load_model`；状态变量在同函数 · `main` `+40`（第 3743 行）初始化为 `SERVER_STATE_LOADING_MODEL`，直到同函数 · `main` `+1273`（第 4976 行）`state.store(SERVER_STATE_READY)` 才切换。也就是说**从「端口可连」到「ready」之间，整个模型加载期都处在 LOADING_MODEL**。这段时间里 pre-routing 中间件（同函数 · `main` `+139`，即第 3842 行后的 `middleware_server_state`）对除 `/models`、`/v1/models`、`/api/tags` 之外的一切路径——**包括 `/health` 自己**——都返回 `ERROR_TYPE_UNAVAILABLE`，而 `crates/llama-cpp-server/llama.cpp/tools/server/server.cpp` · `format_error_response` `+0`（第 1127 行）把该类型映射成 **HTTP 503**。同函数 · `main` `+184`（第 3887 行 `handle_health` lambda）里的注释「error and loading states are handled by middleware」说的正是这件事：它自己只负责在 ready 后回 `{"status":"ok"}`。
 
 > 这段上游行为**不是 Tabby 的契约**，而是「2xx 代表可用」这一判断的**唯一依据**。升级 llama.cpp 子模块时值得复核三点：`SERVER_STATE_LOADING_MODEL` 是否仍是初值、`/health` 是否仍被中间件拦、`ERROR_TYPE_UNAVAILABLE` 是否仍映射 503。
 
@@ -1201,7 +1201,7 @@ flowchart TD
 |---|---|---|---|
 | ① stdin/stdout 裸管道 | 把请求 JSON 直接喂给进程的 stdin | ❌ **不支持** | 实测把 `{"input":"ping"}` 经管道写入 llama-server 的 stdin：进程从头到尾不读 stdin，服务端只认 socket 上的 HTTP，管道里的 JSON 一次都没被识别 |
 | ② 命名 FIFO + 自定义协议 | 剥掉 httplib，让 llama-server 在管道上说一套自定义帧协议 | ❌ 需 fork 上游 | `tools/server/` 的输入通道只有 HTTP socket 与命令行参数两类；管道要自己写服务端循环、帧协议、并发队列，等于重写 server 外壳 |
-| ③ **Unix Domain Socket（AF_UNIX）+ HTTP 协议** | `--host <路径>.sock` | ✅ **原生支持** | `common/arg.cpp` · `parse` `+2736`：`--host` 以 `.sock` 结尾即绑 AF_UNIX；分支在 `tools/server/server.cpp` · `main` `+4933`（`is_sock` 分支 `set_address_family(AF_UNIX)` + `bind_to_port(hostname, 8080)`，后者参数被忽略） |
+| ③ **Unix Domain Socket（AF_UNIX）+ HTTP 协议** | `--host <路径>.sock` | ✅ **原生支持** | `crates/llama-cpp-server/llama.cpp/common/arg.cpp` · `common_params_parser_init` `+1509`（`--host` 的参数定义，第 2736 行）；AF_UNIX 分支在 `crates/llama-cpp-server/llama.cpp/tools/server/server.cpp` · `main` `+1229~+1236`（`is_sock` 分支 `set_address_family(AF_UNIX)` + `bind_to_port(hostname, 8080)`，后者参数被忽略） |
 | ④ 进程内链接（彻底没有 IPC） | 把 llama.cpp 编成库链进 tabby 主进程 | ⚠️ 超出本篇 | 全仓库没有任何库形态的 llama 依赖（`crates/` 与 `Cargo.toml` 查过，只有子进程 + HTTP 这一条路）；而且这条路会丢掉 §1.1 用子进程的三条理由（隔离 / 复用上游 / 解耦 GPU 后端），属于另一次架构决策 |
 
 所以现实可行的「管道化」= **方案 ③**：线上传输协议**仍然是 HTTP/1.1**，只是底下的「插座」从 AF_INET（127.0.0.1 环回）换成 AF_UNIX（磁盘上的 socket 文件）。URL、JSON、状态码、错误报文全部不变。
@@ -1218,16 +1218,16 @@ flowchart TD
 | 100 × POST /v1/embeddings | 1776.4 ms（均 17.76 ms/req） | 1572.8 ms（均 15.73 ms/req） | 约快 11% |
 | 100 个请求复用 1 条连接（keep-alive） | — | 72.4 ms（均 **0.72 ms/req**） | 单请求传输开销几乎归零，剩余耗时都是推理本身 |
 
-第三行说明另一件事：llama-server **本来就支持 keep-alive**（httplib 默认 `CPPHTTPLIB_KEEPALIVE_MAX_COUNT 100` / `KEEPALIVE_TIMEOUT 5s`，`vendor/cpp-httplib/httplib.h` `+17` `+25`），一条连接连吃 100 个请求全部成功。所以「每请求新连接」的固定成本（TCP 握手 + 进程/任务队列）是可以被复用消掉的——这一点与选不选 UDS 是两回事，但复用后 UDS 的每请求成本更低。
+第三行说明另一件事：llama-server **本来就支持 keep-alive**（httplib 默认 `CPPHTTPLIB_KEEPALIVE_MAX_COUNT 100` / `KEEPALIVE_TIMEOUT 5s`，`crates/llama-cpp-server/llama.cpp/vendor/cpp-httplib/httplib.h` · `Const:CPPHTTPLIB_KEEPALIVE_MAX_COUNT` 第 26 行、`Const:CPPHTTPLIB_KEEPALIVE_TIMEOUT_SECOND` 第 18 行、`Const:CPPHTTPLIB_KEEPALIVE_TIMEOUT_CHECK_INTERVAL_USECOND` 第 22 行 = 10000 微秒），一条连接连吃 100 个请求全部成功。所以「每请求新连接」的固定成本（TCP 握手 + 进程/任务队列）是可以被复用消掉的——这一点与选不选 UDS 是两回事，但复用后 UDS 的每请求成本更低。
 
-**3. 上层逻辑几乎不用动。** 协议没变，所以 `crates/http-api-bindings/src/embedding/llama.rs` · `embed` `+88` 的重试口径（对 "Connection reset by peer" / "Broken pipe" 做 3 次指数退避——服务挂掉时 UDS 上同样报这类错）、`rate_limit.rs` 的 6000/min 漏桶、supervisor 的 stderr 环形缓冲与 `GET /health` 行过滤（§2.5.5）全部照旧。实测 socket 模式下请求日志（`log_server_r: request: POST /v1/embeddings 200`）依然从 stderr 出来。
+**3. 上层逻辑几乎不用动。** 协议没变，所以 `crates/http-api-bindings/src/embedding/llama.rs` · `embed` `+27`（第 88 行 `ExponentialBackoff::from_millis(100).map(jitter).take(3)`，判定在 `+49~+50`：对 "Connection reset by peer" / "Broken pipe" 做 3 次指数退避——服务挂掉时 UDS 上同样报这类错）、`crates/tabby/src/services/completion/rate_limit.rs` 的 6000/min 漏桶、supervisor 的 stderr 环形缓冲与 `GET /health` 行过滤（§2.5.5）全部照旧。实测 socket 模式下请求日志（`log_server_r: request: POST /v1/embeddings 200`）依然从 stderr 出来。
 
 ### 4.3 代价与新问题（全部实测踩过）
 
 | # | 问题 | 实测表现 | 对策 |
 |---|---|---|---|
-| 1 | **socket 文件残留，重启被卡死**（最要命） | SIGTERM 后 `.sock` 文件仍在磁盘——`server.cpp` · `main` `+4924` 的 `clean_up()` 只调 `svr->stop()`，不 unlink。看护循环用**同一路径**重起时直接 `main: couldn't bind HTTP server socket` 退出，自愈循环变成交替崩溃 | supervisor 每次 `spawn` 前 `std::fs::remove_file(&sock_path)`（一行）；或每轮换新路径 |
-| 2 | **路径长度硬上限** | macOS `sockaddr_un.sun_path` 104 字节（httplib 在 `+3553` 处直接按 `sun_path` 尺寸拒绝超长）；实测整路径 ≥128 字符全部 `BIND_FAILED`，约 40 字符的路径正常 | 用 `/tmp/tabby/llama.sock` 这类短路径，别把 socket 放进深目录 |
+| 1 | **socket 文件残留，重启被卡死**（最要命） | SIGTERM 后 `.sock` 文件仍在磁盘——`crates/llama-cpp-server/llama.cpp/tools/server/server.cpp` · `main` `+1221` 的 `clean_up()` 只调 `svr->stop()`，不 unlink。看护循环用**同一路径**重起时直接 `main: couldn't bind HTTP server socket` 退出（该日志在同文件 · `main` `+1251`），自愈循环变成交替崩溃 | supervisor 每次 `spawn` 前 `std::fs::remove_file(&sock_path)`（一行）；或每轮换新路径 |
+| 2 | **路径长度硬上限** | macOS `sockaddr_un.sun_path` 104 字节（`crates/llama-cpp-server/llama.cpp/vendor/cpp-httplib/httplib.h` 第 3555 行按 `sizeof(sockaddr_un::sun_path)` 直接返回 `INVALID_SOCKET`）；实测整路径 ≥128 字符全部 `BIND_FAILED`，约 40 字符的路径正常 | 用 `/tmp/tabby/llama.sock` 这类短路径，别把 socket 放进深目录 |
 | 3 | **客户端库要支持 UDS** | Tabby 现锁的 reqwest 0.12.4 **没有** `.unix_socket()`；该 API 在 0.12.24 已存在且**无 feature 门控**，workspace 声明本就是 `"0.12"`，`cargo update -p reqwest` 即可拿到 | 见 §4.4 两个客户端写法（升级库 / 手写 framing 零新依赖） |
 | 4 | **Windows 没有 AF_UNIX** | Tabby 是桌面产品，Windows 用户占大头 | 保留 TCP 路径；UDS 只能作为 Unix 类平台的可选传输，不能无条件替换 |
 
@@ -1238,7 +1238,7 @@ flowchart TD
 
 ### 4.4 简单实现：改动点一共三处
 
-**① 启动参数**（`supervisor.rs` · `LlamaCppSupervisor.new` `+58`，把两行 `--port` 换掉；重起前先 unlink）：
+**① 启动参数**（`crates/llama-cpp-server/src/supervisor.rs` · `impl LlamaCppSupervisor` · `new` `+34~+35`，即第 59–60 行的 `.arg("--port").arg(port.to_string())` 两行换掉；重起前先 unlink）：
 
 ```rust
 let sock_path = std::path::PathBuf::from("/tmp/tabby/llama-emb.sock");
@@ -1250,7 +1250,7 @@ std::fs::remove_file(&sock_path).ok();
 command.arg("--host").arg(sock_path.to_string_lossy());
 ```
 
-**② 就绪探测**（同文件 · `LlamaCppSupervisor.new` `+182`）：`self.client.get(api_endpoint + "/health")` 换成 UDS 客户端的 `get("http://localhost/health")`——URL 的 host 段在 UDS 下是占位符，按惯例写 `localhost`。
+**② 就绪探测**（同文件 · `impl LlamaCppSupervisor` · **`start`** `+5`，即第 182 行的 `.get(api_endpoint(self.port) + "/health")`；注意它是独立方法 `pub async fn start(&self)`，不在 `new` 体内，`new` 的函数体只到第 171 行）：把该处换成 UDS 客户端的 `get("http://localhost/health")`——URL 的 host 段在 UDS 下是占位符，按惯例写 `localhost`；同函数第 178 行每次调用都新建 `reqwest::Client::builder().no_proxy().build()`，换 UDS 时在这里加 `.unix_socket(&sock_path)` 即可。
 
 **③ 业务客户端**，两个写法任选：
 
