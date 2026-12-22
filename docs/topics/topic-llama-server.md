@@ -812,6 +812,7 @@ flowchart TD
 - [ ] **崩溃自愈边界**：未人为 kill 子进程验证重启与「5 次/60s 退出」。
 - [ ] **各 GPU 后端（cuda/rocm/vulkan）实际编译**：本机 Apple Silicon 只能验 Metal 路径。
 - [ ] **`GGML_NATIVE=OFF` 跨机分发**：未在异构机器上验证产物可移植性。
+- [ ] **向量（embedding）链路 §2.3**：`create_embedding` 全链路（开关门控、`EmbeddingServer::new`、`--embedding --ubatch-size` 命令行差异、HTTP `/embeddings` 客户端解析、失败口径 6 条）均为读码推断，未做进程级实测——未真启一个向量进程观测端口占用、未实测开关关闭时 `semantic_search` 的挂载行为。
 
 ### 3.3 源码索引
 
