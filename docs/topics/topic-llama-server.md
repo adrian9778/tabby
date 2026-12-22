@@ -408,6 +408,10 @@ flowchart TD
 | ⑥-H | `crates/llama-cpp-server/src/lib.rs` · `create_embedding` `+6` | `crates/http-api-bindings/src/embedding/mod.rs` · `create` `+0` | 槽位 Http：`http_api_bindings::create_embedding(http).await`，**不起子进程** | 外部 API 失败 → 由调用方处理 |
 | ⑦ | `crates/llama-cpp-server/src/lib.rs` · `create_embedding` `+21` | — | `Some(Arc::new(EmbeddingServer))` 或 `Some(Arc<dyn Embedding>)` 返回 | — |
 
+**为什么这条链要穿过三层才到函数体？** 表面上看第 ②③ 步是两层「什么都不做的纯转发」（`embedding::create` 只调 `model::load_embedding`，`load_embedding` 只调 `llama_cpp_server::create_embedding`）。真正的设计意图是**分层边界**：`embedding::create` 是服务层对启动入口（`serve::main`）暴露的门面，只暴露 `&ModelConfig → Option<Arc<dyn Embedding>>` 这一个签名，使启动代码不必知道底层实现细节。中间的 `load_embedding` 是模型加载层的统一收口点——补全与对话侧有对应的 `load_completion_and_chat`，向量侧有 `load_embedding`，未来若需要在加载前做统一的槽位预处理（比如校验、日志、指标），只需改这一层，不需要触碰 `serve::main` 或 `llama_cpp_server`。这种「转发层看似冗余、实为扩展点」的结构在 Tabby 里成对出现，读到时不要急着删。
+
+**开关为什么判两次？** 第 ① 步在 `serve::main` 判一次，第 ④ 步在 `create_embedding` 内部又判一次。这不是笔误：两处判定的**责任不同**。`serve::main` 那一次负责「要不要进入整条向量装配（含 `download_model_if_needed`）」；`create_embedding` 内部那一次负责「库函数自身在被其它调用方直接调用时仍然安全」——`create_embedding` 是 `pub` 的，理论上可被本 crate 外的代码调用，若它不自行检查开关，调用方就会绕过启动层拿到一个不该存在的进程。代价是多判一次环境变量（`std::env::var` 有极小开销），换来的是这条 API 无论被谁调用都语义一致。
+
 ### 2.3.3 `EmbeddingServer::new`：把配置变成一条 `embedding=true` 的 llama-server 命令
 
 `EmbeddingServer`（`crates/llama-cpp-server/src/lib.rs` · `EmbeddingServer` `+0`）是一个**非 `Arc` 值字段**持有的结构体——这与补全/对话侧的 `Arc<LlamaCppSupervisor>` 不同，向量进程没有「共享引用」概念，只有一个持有者。
@@ -420,6 +424,22 @@ flowchart TD
 4. **返回 `Self { server, embedding }`**：`server` 字段标 `#[allow(unused)]`，意味着它只用来在 drop 时触发 `abort`（见 2.3.7）。
 
 > **关键差异**：`EmbeddingServer::new` 内部**没有** `if completion == chat` 那类合并判断（§2.4 ⑦）——向量槽永远单进程。也不存在「补全缺模板」这层校验（向量化不需要模板）。
+
+**为什么向量槽不需要「合并」？** 合并（§2.4 ⑦）要回答的问题是「补全与对话**两份配置**能不能共享一个进程」。向量侧**根本没有两份配置**——`create_embedding` 收到的是一个 `ModelConfig`，只对应一个槽。单槽就单进程，合并判断在这里没有输入、无从谈起。这与 §2.4 的对比是理解两者的关键：**合并判断不是「要不要复用进程」的技术细节，而是「配置有冗余」才有的问题**。向量链路天然无冗余（一个 embedding 槽 = 一个进程），所以整条链路从根上就没有这个分支。
+
+**`EmbeddingServer::new` 的 5 个参数逐个看（为什么是这 5 个、缺了会怎样）**：
+
+| 参数 | 来源 | 为什么需要 | 若缺失/错误的后果 |
+|---|---|---|---|
+| `num_gpu_layers` | `llama.num_gpu_layers` | 决定 `-ngl` 是否出现；`>0` 才上 GPU | 为 `0` 时整个参数缺失，进程纯 CPU 跑，速度骤降但不报错 |
+| `model_path` | `resolve_model_path` 的结果 | `-m` 指向 GGUF 入口文件 | 传错路径 → llama-server 启动即崩 → 看护循环 5 次/60s → 整个 Tabby 退出 |
+| `parallelism` | `llama.parallelism` | `-np` 并发槽位数，决定同时处理几个请求 | 过小 → 排队；过大 → 显存翻倍 |
+| `enable_fast_attention` | `llama.enable_fast_attention.unwrap_or_default()` | `-fa` 快速注意力 | 默认 `false`，不开也正确只是慢 |
+| `context_size` | `llama.context_size` | `--ctx-size` 上下文窗口 | 过小 → 长输入被截断；过大 → 显存翻倍 |
+
+**注意 `enable_fast_attention` 与补全/对话侧的取值方式完全一致**（都是 `unwrap_or_default()`），这说明向量进程复用同一套 Supervisor 参数语义，只是 `name`/`embedding`/`chat_template` 三个槽位不同。
+
+**为什么 `server` 字段标 `#[allow(unused)]` 还能起作用？** `EmbeddingServer` 的 `server` 字段在 `new` 之后**从不被读取**——封装完成后所有请求都走 `embedding`（HTTP 客户端）而非直接操作子进程。`#[allow(unused)]` 是「确实没用、但必须存在」的显式声明：`server` 的存在性唯一目的是**延长子进程生命周期**。一旦 `EmbeddingServer` 被 drop，`server` 随之 drop → `LlamaCppSupervisor` 的 `Drop` 触发 `handle.abort()` → `kill_on_drop` 连带杀子进程。所以这个字段是「活着的理由」不是「死代码」——删掉它，向量进程会在 `new` 返回后立刻被回收，`/embeddings` 瞬间失效。
 
 ### 2.3.4 A 段 · 函数内部主流程图
 
@@ -524,7 +544,9 @@ flowchart TD
 | 5 | ⑥ spawn 失败 | `panic: Failed to start llama-server <embedding>` | 二进制存在但不可执行 |
 | 6 | ⑦ 就绪轮询永不返回 2xx | **不 panic**，无限重试 | 子进程反复崩 → 看护循环 5 次/60s → `exit(1)` |
 
-> **与 §2.4 失败口径最大的不同**：向量链**没有**「模板缺失」这类失败（2.3.1 第 4 点）——`EmbeddingServer::new` 不传 `chat_template`，`create_embedding` 也不校验 `prompt_template`。向量化不需要模板，所以「向量进程起不来」只可能是开关/入口/二进制/端口/spawn/健康六类原因之一。
+> **为什么「就绪轮询」是无限重试而不是有限重试？** 看护循环（`supervisor.rs` · `LlamaCppSupervisor.new` `+85`~`+140`）负责的是「进程**起来了但反复崩溃**」的自愈；`start()` 负责的是「进程**还没起来**就持续等」。两者分工明确：`start()` 只在 `GET /health` 未返回 2xx 时**继续等**，不计数；真正计数的是子进程崩溃后的看护重启。所以「权重加载要十几秒」不会触发「5 次/60s 退出」——那是**崩溃自愈**的阈值，不是**启动等待**的阈值。只有子进程真正崩了（加载失败、显存不足等），看护循环才会在 60 秒内累计 5 次崩溃并 `exit(1)` 带走整个 Tabby。这个区分是排查「启动卡住」与「启动后整体退出」两类现象的分水岭。
+
+> **与 §2.4 失败口径最大的不同**：向量链**没有**「模板缺失」这类失败（2.3.1 第 4 点）——`EmbeddingServer::new` 不传 `chat_template`，`create_embedding` 也不校验 `prompt_template`。向量化不需要模板，所以「向量进程起不来」只可能是开关/入口/二进制/端口/spawn/健康六类原因之一。这六类里，**除第 1 类（开关没开，静默返回 `None`）外，其余五类都是 panic**，且全部发生在 `serve::main` 的向量装配阶段——所以「向量进程起不来」绝不会表现为「服务起来了但语义搜索报错」，而是**启动即失败**（第 2~5 类）或**启动挂住**（第 6 类）。
 
 ### 2.3.9 一次真实配置走一遍
 
@@ -595,6 +617,10 @@ flowchart TD
 | ⑧ | `crates/llama-cpp-server/src/lib.rs` · `create_completion_and_chat` `+45` | — | 返回 `(Arc<dyn CompletionStream>, PromptInfo, Arc<dyn ChatCompletionStream>)` | — |
 
 > **与 §2.3.2 的对照**：两条链在 `serve::main` 的 `create_completion_service_and_chat` 与 `embedding::create` 处**同时**开始各自装配。向量链 ⑤ 之后只起**一个**进程（名字固定 `embedding`）；补全/对话链 ⑥ 之后按「两配置是否全等」起 **1 个或 2 个**进程（名字 `chat` / `completion`）。向量链的 `serve::main` 入口是 `main` `+16`（`embedding::create`），补全/对话链入口是 `main` `+60`——**向量装配在源码里先出现**，所以本机端口顺序是向量最先、对话其次、补全最后（仅双模型时）。（`serve::main` 指 `crates/tabby/src/serve.rs` 的 `main`，`+16`/`+60` 是对它的行偏移。）
+
+**为什么这条链比向量链多一层转发？** 向量链是「服务层 → 模型加载层 → crate」三层；补全/对话链是「服务层（`create_completion_service_and_chat`）→ 加载层（`load_code_generation_and_chat`）→ 加载层（`load_completion_and_chat`）→ crate」四层。多出来的一层是 `load_code_generation_and_chat`：它除了转发 `load_completion_and_chat` 的**三元组**，还要用补全流 `engine.clone()` 再包一层 `CodeGeneration::new(engine, completion_model)`，**把补全流升级成带停用词、带补全模型配置的代码生成对象**（`crates/tabby-inference/src/code.rs` · `CodeGeneration` `+0`）。这个对象是 `tabby serve` 对外提供代码补全的**实际载体**——`load_completion_and_chat` 只返回裸的 `CompletionStream`，而代码补全需要 `CodeGeneration`（能处理 `additional_stop_words`、能拿模型配置）。所以这层不是「冗余转发」，而是**「补全流 → 代码生成器」的语义升级层**。理解这一点就能明白为什么 `serve::main` 拿到的不是 `Arc<dyn CompletionStream>` 而是 `Arc<CodeGeneration>`。
+
+**第 ④ 步的选路为什么放在 `load_completion_and_chat` 而不是上层？** 因为它拿到的是**两份 `Option<ModelConfig>`**（`completion_model`、`chat_model`），选路要同时看两个槽的类型：两槽都 `Local` → 走合并链（⑤）；否则 → 走 per-slot 分支（⑦）。若把这个判定上移到 `serve::main`，启动代码就得自己处理四种组合（Local/Local、Local/Http、Http/Local、Http/Http），把「选路」这个横切关注点散落到装配层。收口在 `load_completion_and_chat` 后，启动代码只看到一个函数、一种返回类型。
 
 ### 2.4.3 A 段 · 函数内部主流程图
 
@@ -726,6 +752,14 @@ flowchart TD
 
 另外两个字段不进这张表，因为它们不是配置字段而是**硬编码**：`name`（本函数里写死 `"chat"`；补全另起时写死 `"completion"`）与 `embedding`（本函数两处都传 `false`；只有向量槽 `create_embedding` 传 `true`）。`name` 只用于日志与端口归属，不影响行为；`embedding` 决定 `--embedding` + `--ubatch-size` 是否出现。
 
+**这张表背后的三条设计逻辑（为什么字段这么定、改错会怎样）**：
+
+1. **`parallelism` 默认 `4`、`num_gpu_layers` 默认 `9999` 是「够用就好 + 全量上 GPU」的两端策略**：前者让本地开发开箱即用（4 路并发不激进），后者让模型默认吃满 GPU（`9999` 在 llama.cpp 里是「全层」的约定值，不是真的要 9999 层）。若把 `parallelism` 默认改成 1，单用户场景排队明显；改成 8，8 路并发同时驻留模型，显存翻倍且多数空闲。这两个默认值都是「保守但可用」的平衡点，不要为「性能更好」调高而牺牲内存。
+
+2. **`num_gpu_layers` 的 `0` 与缺省不等价，是这张表最反直觉的一条**：缺省走 serde 的 `default_num_gpu_layers()` 得 `9999`；显式写 `0` 才真正去掉 `-ngl`。**为什么这样设计**：让「不写」默认全 GPU（桌面/单机主流场景），同时保留「显式 0 = 纯 CPU」这个逃生舱（GPU 不足、显存紧张、需要在无 GPU 机器跑）。若把缺省改成 0，所有没显式配置的用户会静默落到 CPU，速度掉一个数量级且无任何报错——这是最危险的隐性回退。
+
+3. **`additional_stop_words` 不进化命令行，却参与进程数量判定，是设计上的「隐形成本」**：它本意是给推理侧用的（`StopConditionFactory` 决定什么时候停止生成），但因为 `PartialEq` 逐字段比较（⑦）把它也纳入了「两配置是否全等」的判据。结果就是：两份配置只差 `additional_stop_words`，会多起一个命令行参数完全一样的 `llama-server`，白白占一份显存。**这是「多起进程」里唯一一种可避免的情况**——只要两槽的 `additional_stop_words` 一致，就不会多起。
+
 ### 2.4.7 进程数量与返回值的完整矩阵
 
 | 补全槽 | 对话槽 | 是否进本函数 | llama-server 进程数 | 名字 | 返回三元组 |
@@ -739,6 +773,8 @@ flowchart TD
 
 > 注意第一行的**同端口**结论：两配置全等时，补全流与对话流的 `api_endpoint` 是同一个 `http://127.0.0.1:<同一端口>`，只是 `kind` 标记不同（`llama.cpp/completion` vs `openai/chat`）。同一个 llama-server 因此同时对外提供补全与对话两类接口。
 
+**为什么「一个进程能同时提供两类接口」？** llama-server 本身不区分「补全」与「对话」——它接受请求，按路径/载荷判断是 `POST /completion`（补全，续写）还是 `POST /chat/completions`（对话，多轮）。所以同端口上挂两个 `kind` 标记只是**客户端视角**的区分：`CompletionServer` 把请求发成补全格式，`ChatCompletionServer` 发成对话格式，两者最终落到**同一个 llama-server 进程**。这就是「模型配置全等 → 只需 1 个进程」的物理依据——不是 Tabby 刻意做进程复用，而是 llama-server 天然支持两类端点，Tabby 只需给它们不同的客户端封装。
+
 ### 2.4.8 引用计数：为什么「最后一个持有者」才停进程
 
 `LlamaCppSupervisor` 实例被 `Arc` 包住，④构造时 `Arc::new(...)` 记 1 次；⑥ 封装对话流时 `server.clone()` 记 2 次；⑧-a 共享分支把**原 `Arc` 移动**进 `CompletionServer`（仍是 2 次，不是 3 次——`clone` 之后那次是 `move`）。两条路径的终态不同：
@@ -749,6 +785,8 @@ flowchart TD
 | ⑧-b 独立 | 1（函数末尾局部变量 `server` 落出作用域被 drop） | 另有自己独立的进程 | 看到**两次**子进程退出 |
 
 **为什么这样设计**：单模型配置下补全侧只是多持了一份引用，`Drop` 触发 `handle.abort()`、`kill_on_drop` 杀子进程的路径只走一次；双模型配置下两个进程生命周期完全独立，互不影响。这条机制解释了 §2.2.5 的「最后一个持有者才真正停进程」，也解释了为什么**关停顺序无所谓**——无论先丢谁，最后一个丢的那一刻才真正停。
+
+**为什么 ⑧-a 用 `move` 而不是 `clone`？** 因为共享分支下 `server` 的 `Arc` 计数**已经够 2 了**（对话流 `clone` 过 1 次）。此时若再 `clone` 一次给补全侧，计数会变 3，但补全与对话共享的其实是同一个进程——没有第三个持有者。用 `move` 把**原 `Arc`**（计数 2 里的一份）挪给 `CompletionServer`，既保证「补全侧也能 drop 时释放」，又不虚构出一个不存在的第 3 份引用。这与「共享进程的引用数 = 2，不因多一个接口而变成 3」的语义严格一致。反观独立分支 ⑧-b 不需要 `move`——它另起一个全新进程，`server` 原值在函数末尾落出作用域自然 drop（计数归 0），补全侧拿的是**自己的**进程。
 
 ### 2.4.9 失败口径（按发生顺序）
 
@@ -765,6 +803,8 @@ flowchart TD
 | 9 | ⑧ 补全侧起第 2 个进程失败 | 同 5/6/7，但 `name` 打成 `completion` | 此时**对话进程已经起来了**，退出会留下已就绪的对话侧——这是与 1~7 最大的差别 |
 
 > **序 8 与序 9 是两处最容易被误判的地方**：序 8 看起来像「启动卡死」，实际是健康检查永远过不了（常见于模型加载失败、显存不足，子进程在崩、看护循环在重启）；序 9 的失败发生在链的中段，日志里会有两个名字不同的 `llama-server` 条目，别当成同一个进程的问题。
+
+**序 9 的「半就绪态」为什么是设计必然？** 因为代码顺序是「先起对话（④⑤），再判等（⑦），才可能起补全（⑧-b）」。对话进程**必须**先就绪，因为⑦的全等比较要用到对话模型的配置——但⑧-b 另起补全时，对话侧**已经是一个活的、可服务的进程**了。所以补全侧失败（二进制/端口/spawn）时，Tabby 已经有一个就绪的对话进程，却整体启动失败退出——这个「白起了一个进程」的中间态是顺序调用的固有代价。若想避免它，需要把两进程的构造并行化（先各自定位二进制、分配端口，再同时 spawn），但当前实现没有这样做——所以排查时若看到「`llama-server <chat> started successfully` 后又跟着 `panic: Failed to start llama-server <completion>`」，不要惊讶，这正是顺序设计的正常表现，而非「对话进程崩了」。
 
 ### 2.4.10 一次真实配置走一遍
 
