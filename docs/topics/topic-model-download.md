@@ -1,6 +1,6 @@
 # 专题：模型下载全流程（从 `serve` 的 `load_model` 到 GGUF 落盘）
 
-> **代码基准**：`adrian@0f096c276`（`docs:` 重生成提交；`crates/tabby-download`、`crates/tabby` 相对 `7d7bf73` 零 diff，源码行为基准不变）；核实日期：2026-12-17；同日增补 `tabby download` 子命令实测（§1.6、§3.1）。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff。
+> **代码基准**：`adrian@d48ed8f35`（`docs:` 重生成提交；`crates/tabby-download`、`crates/tabby` 相对 `7d7bf73` 零 diff，源码行为基准不变）；核实日期：2026-12-17；同日增补 `tabby download` 子命令实测（§1.6、§3.1）。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff；2026-12-23 全库锚点复验通过，`crates/`、`ee/`、`python/`、`clients/` 相对旧基准零源码改动，本次仅修正定位与规范
 > **范围**：覆盖 `tabby serve` 启动期自动下载、`tabby download` 子命令、URL 生成、下载/校验/重试、落盘位置、分支与失败。**不覆盖**：模型加载进 llama.cpp（`llama-cpp-server` 如何起进程）、推理请求路径、索引系统。
 > **术语约定**：GGUF = llama.cpp 使用的单文件量化模型权重格式；partition = 大模型被切成若干片（`model-00001-of-00005.gguf` …）；FIM = Fill-in-the-Middle 代码补全。
 
@@ -520,9 +520,9 @@ flowchart TD
 
 **关联文档**
 
-- `docs/sourceReader/06-model-providers.md`（模型提供商集成，本章是它的下载深度展开）
+- [模型注册表与下载](../sourceReader/07-模型注册表与下载.md) §2.2 / §2.3（注册表与加载的全局视图，本篇是它的下载深度展开）
 - `docs/readme.md`（本地安装/启停/模型目录实测）
-- `docs/sourceReader/03-core-crates.md`（tabby-download / tabby-common 归属）
+- [系统骨架与生产总览](../sourceReader/02-系统骨架与生产总览.md) §3.1 / §3.2（tabby-download / tabby-common 归属与依赖方向）
 
 ---
 

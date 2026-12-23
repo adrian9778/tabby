@@ -1,7 +1,7 @@
 # 专题：MCP 代码搜索服务（`tabby-mcp-server`）
 
-> **代码基准**：`adrian@0f096c276`（2026-12-17 核对；相对 `3424897` 无源码改动，仅推进基准）。相关文件：`crates/tabby-mcp-server/src/lib.rs`（711 行）、`crates/tabby-mcp-server/Cargo.toml`、`crates/tabby/src/serve.rs`、`crates/tabby-common/src/config.rs`。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff。
-> **范围**：讲清 Tabby 如何把 `config.toml` 里的每个 `[[repositories]]` 暴露成独立的 MCP（Model Context Protocol）代码搜索服务——启用条件、路径怎么来、四个工具各自做什么、返回体有什么预算、错误如何呈现，以及它和 EE 每小时建索引那条链路如何靠 `source_id` 对齐。**不覆盖**：`tabby serve` 的整体启动顺序（见 [serve 启动流程](topic-serve-startup.md)）、Tantivy 索引怎么建（见 [10-indexing-system](../sourceReader/10-indexing-system.md)）、MCP 协议本身的 JSON-RPC 规范。
+> **代码基准**：`adrian@d48ed8f35`（2026-12-23 复核；旧核对 2026-12-17；相对 `3424897` 无源码改动，仅推进基准）。相关文件：`crates/tabby-mcp-server/src/lib.rs`（711 行）、`crates/tabby-mcp-server/Cargo.toml`、`crates/tabby/src/serve.rs`、`crates/tabby-common/src/config.rs`。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff；2026-12-23 全库锚点复验通过，`crates/`、`ee/`、`python/`、`clients/` 相对旧基准零源码改动，本次仅修正定位与规范
+> **范围**：讲清 Tabby 如何把 `config.toml` 里的每个 `[[repositories]]` 暴露成独立的 MCP（Model Context Protocol）代码搜索服务——启用条件、路径怎么来、四个工具各自做什么、返回体有什么预算、错误如何呈现，以及它和 EE 每小时建索引那条链路如何靠 `source_id` 对齐。**不覆盖**：`tabby serve` 的整体启动顺序（见 [serve 启动流程](topic-serve-startup.md)）、Tantivy 索引怎么建（见 [代码索引与检索](../sourceReader/11-代码索引与检索.md)）、MCP 协议本身的 JSON-RPC 规范。
 > **术语**：**MCP** = Model Context Protocol，一个让 AI 客户端（Claude Code、Cursor 等）挂载外部工具/数据源的开放协议；**slug** = 由仓库显示名派生的 URL 片段，决定 `/mcp/<slug>` 这个路径；**aggregate** = 多仓库时额外挂的 `/mcp/all` 扇出端点；**RRF** = Reciprocal Rank Fusion，把 embedding 召回与 BM25 两路排序融合成一个分数。
 
 ---
@@ -261,7 +261,7 @@ curl -sN http://localhost:8080/mcp/all -X POST \
 | 新增/调整 `[[repositories]]` 顺序 | 提醒用户 `source_id` 会位移、需等重建索引（见 §2.5） |
 | 改 `TABBY_MCP_TOKEN` 语义 | `docs/readme.md` 的 MCP 接入说明、`12-configuration-reference.md` 环境变量表 |
 | 加新工具 | `handle_list_tools_request` 的 `tools` 数组 + `handle_call_tool_request` 的分发 + 本专题 §1.4 与 §2.4 |
-| 改响应预算常量 | 本专题 §1.4、`05-api-reference.md` §5.9.1 |
+| 改响应预算常量 | 本专题 §1.4、[MCP 代码搜索](../sourceReader/12-MCP代码搜索.md) §2.4 |
 | 改 `rust-mcp-*` 版本 | `endpoint()` 里 `McpAppState` 字段与 `streamable_http_routes` 签名可能变化 |
 
 ---
@@ -302,4 +302,4 @@ curl -sN http://localhost:8080/mcp/all -X POST \
 | `dir` | 同上 | 只认 `git_url` |
 | `config_index_to_id` | 同上 | 下标 → `config:{hash}` |
 
-**入站链接**：[专题目录](README.md)、[serve 启动流程](topic-serve-startup.md)、[03-core-crates](../sourceReader/03-core-crates.md) §3.8.1、[05-api-reference](../sourceReader/05-api-reference.md) §5.9.1。
+**入站链接**：[专题目录](README.md)、[serve 启动流程](topic-serve-startup.md)、[系统骨架与生产总览](../sourceReader/02-系统骨架与生产总览.md) §3.1、[MCP 代码搜索](../sourceReader/12-MCP代码搜索.md) §2.4。

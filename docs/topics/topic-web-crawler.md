@@ -1,7 +1,7 @@
 # 专题：网页爬虫与 preset web documents 入库
 
 > 主题：EE 的「网页文档」怎么被爬成 Markdown、怎么进 tantivy 索引、preset（内置 384 个文档站）与 custom（用户自定义）两条来源的差异、以及「为什么它不重复爬」。
-> **代码基准**：`adrian@25131952b`（2026-12-22 复核）。所有文件路径均相对仓库根目录。
+> **代码基准**：`adrian@d48ed8f35`（2026-12-23 复核）。所有文件路径均相对仓库根目录；2026-12-23 全库锚点复验通过，`crates/`、`ee/`、`python/`、`clients/` 相对旧基准零源码改动，本次仅修正定位与规范
 
 ---
 
@@ -267,7 +267,7 @@ flowchart TD
 ### 3.1 代码回核记录（2026-12-22 复核）
 
 - `crates/`、`ee/` 相对旧文档基准 `0f096c276` 零 diff。
-- 本篇所有锚点经校验器核对（校验命令见 `docs/topics/UPDATE-SPEC.md` §4），结果 ✗ 0、? 0。
+- 本篇所有锚点经校验器核对（校验命令见 [UPDATE-SPEC](UPDATE-SPEC.md) §4），结果 ✗ 0、? 0。
 - preset 站点数 384 为实测（解析 `PRESET_WEB_DOCUMENTS_DATA`），与单元测试 `assert_eq!(384, ...)` 一致。
 
 ### 3.2 已知缺口

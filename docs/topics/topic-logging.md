@@ -1,6 +1,6 @@
 # 专题：日志相关（这个项目里记录日志的内容与机制）
 
-> **代码基准**：`adrian@0f096c276`（2026-12-18；`crates/`、`ee/` 相对 `7d7bf73` 零 diff）。全文上次整体复核为 `7d7bf73`（2026-12-16），EventLogger 相关内容于 2026-12-17 单独核对过。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff。
+> **代码基准**：`adrian@d48ed8f35`（2026-12-23 复核；旧核对 2026-12-18；`crates/`、`ee/` 相对 `7d7bf73` 零 diff）。全文上次整体复核为 `7d7bf73`（2026-12-16），EventLogger 相关内容于 2026-12-17 单独核对过。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff；2026-12-23 全库锚点复验通过，`crates/`、`ee/`、`python/`、`clients/` 相对旧基准零源码改动，本次仅修正定位与规范
 > **范围**：覆盖 Tabby 主进程与各子进程**产生的全部日志**——① Rust 结构化日志（`tracing`，含文件/行号、级别、`RUST_LOG` 控制、OTLP 导出）；② 事件日志（`EventLogger` 记录的补全生成/查看/选中/放弃与对话完成事件；客户端经 `/v1/events` 上报 view/select/dismiss，服务端补全/对话流程也会直接产生事件；落地链路包括 OSS 文件 JSONL、EE SQLite 和 Hub `write_log` 转发）；③ Prometheus `/metrics`；④ 匿名用量遥测（`usage`）；⑤ `llama-server` 子进程 stderr 的收集、诊断与重试；⑥ 模型下载的进度条与完整性日志；⑦ 启动/下载子命令的用户可见提示（banner、InfoMessage、spinner）。**不覆盖**：HTTP 请求的访问日志中间件（项目无独立的 access-log 中间件，见 §3.2）、LLM 推理服务自身（`http_api_bindings` 等）的内部日志细节、前端 IDE 扩展的日志、数据库表内容的业务含义。
 > **术语约定**：OSS = 开源构建（`cargo build`，无 `ee` feature）；EE = 企业版（`cargo build --features ee`，对应 `tabby_webserver` crate）；`prod` feature = 生产构建特性（`cfg!(feature = "prod")`，影响默认日志级别与启动 spinner）；TABBY_ROOT = 数据根目录（默认 `~/.tabby`，可用 `TABBY_ROOT` 覆盖）；事件日志 = 由 `EventLogger` 接收的结构化业务事件，其中 view/select/dismiss 通常由 IDE 扩展 POST 到 `/v1/events`，completion/chat_completion 主要由服务端流程直接记录，与「服务端 tracing 结构化日志」是两套东西。
 

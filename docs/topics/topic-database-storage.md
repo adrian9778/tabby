@@ -1,9 +1,9 @@
 # 专题：数据库相关的操作（这个项目里所有数据入库 / 落盘的情况）
 
-> **代码基准**：`adrian@0f096c276`（2026-12-17 复核；相对 `3424897` 无源码改动，仅推进基准）。所有路径相对仓库根目录。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff。
+> **代码基准**：`adrian@d48ed8f35`（2026-12-23 复核；旧核对 2026-12-17；相对 `3424897` 无源码改动，仅推进基准）。所有路径相对仓库根目录。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff；2026-12-23 全库锚点复验通过，`crates/`、`ee/`、`python/`、`clients/` 相对旧基准零源码改动，本次仅修正定位与规范
 > **范围**：Tabby 全部**数据持久化面**——① EE SQLite 数据库（连接、迁移、备份、**27 个 DAO / 167 个 pub 函数 / 26 张业务表**、事务、缓存、**自动清理/保留**）；② 用户行为事件入库（OSS 文件 JSONL + EE SQLite 双写）；③ 代码/文档索引存储（tantivy，含 ingested 的 DB↔索引分工）；④ 进程内缓存；⑤ 其余落盘文件（配置、匿名 ID、仓库快照、模型清单）。**不覆盖**：模型文件本身的下载校验（见 `topic-model-download.md`）、日志记录通道（见 `topic-logging.md`）、tantivy 检索打分算法。
 >
-> **关于 Redis 的重点结论**：**这个项目没有 Redis，也没有任何 Redis 客户端依赖。** 全仓库（`*.rs` + 所有 `Cargo.toml`，关键词 `redis|memcached|fred|sled|rocksdb`，排除 node_modules）唯一命中是 `ee/tabby-webserver/src/service/preset_web_documents_data.rs` · `Const:PRESET_WEB_DOCUMENTS_DATA` `+29` 里的一条**网页爬虫种子配置** `"name":"Redis","crawlerStart":"https://redis.io/docs/"`——它只是让爬虫去抓 redis.io 的文档，跟 Redis 数据库毫无关系。Tabby 的"缓存/KV"角色全部由**进程内 `cached` crate** 和 **SQLite** 承担，详见 §5、§6。
+> **关于 Redis 的重点结论**：**这个项目没有 Redis，也没有任何 Redis 客户端依赖。** 全仓库（`*.rs` + 所有 `Cargo.toml`，关键词 `redis|memcached|fred|sled|rocksdb`，排除 node_modules）唯一命中是 `ee/tabby-webserver/src/service/preset_web_documents_data.rs` · `Const:PRESET_WEB_DOCUMENTS_DATA` `+29` 里的一条**网页爬虫种子配置** `"name":"Redis","crawlerStart":"https://redis.io/docs/"`——它只是让爬虫去抓 redis.io 的文档，跟 Redis 数据库毫无关系。Tabby 的"缓存/KV"角色全部由**进程内 `cached` crate** 和 **SQLite** 承担，详见 §0.2 与 §2.5。
 
 ---
 

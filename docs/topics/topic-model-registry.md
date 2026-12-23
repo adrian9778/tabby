@@ -1,7 +1,7 @@
 # 专题：模型注册表与下载（registry 同步 → 分片下载 → 完整性校验）
 
 > 主题：Tabby 从「一句 `--model TabbyML/Qwen2.5-Coder-1.5B`」到「磁盘上出现可用 gguf 文件」的完整机制——模型元数据（`models.json`）怎么从远端 registry 拉到本地、分片下载怎么重试与校验、启动期与推理期两条「解析模型路径」的分支到底走哪条。
-> **代码基准**：`adrian@25131952b`（2026-12-22 复核）。所有文件路径均相对仓库根目录。
+> **代码基准**：`adrian@d48ed8f35`（2026-12-23 复核）。所有文件路径均相对仓库根目录；2026-12-23 全库锚点复验通过，`crates/`、`ee/`、`python/`、`clients/` 相对旧基准零源码改动，本次仅修正定位与规范
 
 ---
 
@@ -294,7 +294,7 @@ $ head -c 200 /Users/vincent/data/tabby/data/models/TabbyML/models.json
 ### 3.1 代码回核记录（2026-12-22 复核）
 
 - `crates/`、`ee/` 相对旧文档基准 `0f096c276` 零 diff。
-- 本篇所有锚点经校验器核对（校验命令见 `docs/topics/UPDATE-SPEC.md` §4），结果 ✗ 0、? 0。
+- 本篇所有锚点经校验器核对（校验命令见 [UPDATE-SPEC](UPDATE-SPEC.md) §4），结果 ✗ 0、? 0。
 - 本机 `/Users/vincent/data/tabby/data` 下的目录结构与本篇 §2.5 描述一致（实测）。
 
 ### 3.2 已知缺口

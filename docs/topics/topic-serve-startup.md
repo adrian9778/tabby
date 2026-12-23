@@ -1,6 +1,6 @@
 # 专题：`serve` 启动过程（从命令行参数到 HTTP 服务监听）
 
-> **代码基准**：`adrian@0f096c276`（2026-12-17 复核；相对 `3424897` 无源码改动，仅推进基准；MCP 挂载带 `TABBY_MCP_TOKEN` 门禁，见 §2.3 与 [MCP 代码搜索服务](topic-mcp-server.md)）。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff。
+> **代码基准**：`adrian@d48ed8f35`（2026-12-23 复核；旧核对 2026-12-17；相对 `3424897` 无源码改动，仅推进基准；MCP 挂载带 `TABBY_MCP_TOKEN` 门禁，见 §2.3 与 [MCP 代码搜索服务](topic-mcp-server.md)）。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff；2026-12-23 全库锚点复验通过，`crates/`、`ee/`、`python/`、`clients/` 相对旧基准零源码改动，本次仅修正定位与规范
 > **范围**：覆盖 `tabby serve` 从进程启动、配置加载、日志/OTel 初始化、模型权重下载与 llama.cpp 子进程拉起、embedding/代码检索/补全/对话各服务装配、路由挂载、到 HTTP 服务开始监听的**完整顺序**，以及其中每一步的前置条件、分支、失败表现与重试/退出策略。**不覆盖**：`tabby download` 子命令（见 `topic-model-download`）、请求到达后的推理路径（补全/对话/事件日志如何被处理）、索引与代码检索的增量更新、Web UI 与 `/mcp/*` 各端点内部逻辑。
 > **术语约定**：EE = 企业版（`cargo build --features ee`，对应 `tabby_webserver` crate）；Local 模型 = `ModelConfig::Local`（本地 GGUF）；Http 模型 = `ModelConfig::Http`（外接 OpenAI 兼容 API）；llama-server = llama.cpp 提供的推理子进程；`prod` feature = 生产构建特性（`cfg!(feature = "prod")`），影响日志级别与启动 spinner；TABBY_ROOT = 数据根目录（默认 `~/.tabby`，可用 `TABBY_ROOT` 环境变量覆盖）。
 

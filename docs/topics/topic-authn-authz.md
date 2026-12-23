@@ -1,8 +1,8 @@
 # 专题：EE 鉴权与权限模型
 
 > 主题：在 Tabby 企业版（EE）里，token 从哪来、怎么验、`AccessPolicy` 怎么按仓库/组判定「谁能看哪个仓库」、组与成员怎么建模。
-> **代码基准**：`adrian@25131952b`（2026-12-22 复核；本轮新建）。所有文件路径均相对仓库根目录。
-> 与既有 `topic-api-server.md` 的关系：那篇 §2.8/§2.11 讲的是「进门四层中间件怎么拦」（HTTP 层 `require_login_middleware`、`AuthBearer` 抽取、license 影响、`/v1*` 授权分支）；本篇讲的是**进门之后**——`AccessPolicy` 如何决定「谁能看哪个仓库」，以及它如何作用于检索、仓库列表、页面、对话四类入口。
+> **代码基准**：`adrian@d48ed8f35`（2026-12-23 复核；本轮新建）。所有文件路径均相对仓库根目录；2026-12-23 全库锚点复验通过，`crates/`、`ee/`、`python/`、`clients/` 相对旧基准零源码改动，本次仅修正定位与规范
+> 与既有 [API 服务](topic-api-server.md) 的关系：那篇 §2.8/§2.11 讲的是「进门四层中间件怎么拦」（HTTP 层 `require_login_middleware`、`AuthBearer` 抽取、license 影响、`/v1*` 授权分支）；本篇讲的是**进门之后**——`AccessPolicy` 如何决定「谁能看哪个仓库」，以及它如何作用于检索、仓库列表、页面、对话四类入口。
 > 双视角：先讲生产实际效果（用户会看到什么、`curl` 怎么调、什么情况下 403），再讲开发调用图（token 签发校验链、`AccessPolicy` 判定、组与成员建模）。
 > 口径提示：EE 鉴权**没有**「权限码」（`repository.read` / `repository.write` / `search` 之类字符串）概念。全仓库 `grep` 不到 `TokenType`/`JwtClaims`/`can_read`/`can_search`/`can_write`/`can_delete`/权限码——实际模型是**「按 `source_id` 的读权限 allow-list」**：每个仓库（source）要么公开、要么授权给一组用户组；**读权限隐含其余一切**（检索、列表、页面、对话都要先过读权限）。这是理解本文所有机制的前提。
 

@@ -1,6 +1,6 @@
 # 专题：命令行参数与子命令（`tabby` 与 `tabby-index-cli` 两个二进制、5 个子命令、11 个参数）
 
-> **代码基准**：`adrian@0f096c276`（核实日期 2026-12-17；工作区相对该提交**无源码改动**，仅有 `docs/` 下的未提交文档改动，不影响本篇结论）。版本号 `0.33.0-dev.0`。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff。
+> **代码基准**：`adrian@d48ed8f35`（核实日期 2026-12-17；工作区相对该提交**无源码改动**，仅有 `docs/` 下的未提交文档改动，不影响本篇结论）。版本号 `0.33.0-dev.0`。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff；2026-12-23 全库锚点复验通过，`crates/`、`ee/`、`python/`、`clients/` 相对旧基准零源码改动，本次仅修正定位与规范
 > **范围**：覆盖仓库里**全部**通过命令行接收参数的可执行程序：`crates/tabby`（`tabby serve` / `tabby download`，含两个隐藏参数）、`crates/tabby-index-cli`（`inspect` / `bench` / `head`）。逐个写清：参数名与取值类型、默认值、必填与依赖关系、参数在哪个符号里被消费、参数如何变成运行时配置、解析失败时的退出码与输出、以及参数与 `config.toml`/环境变量之间的**优先级与冲突**。
 > **不覆盖**：`serve` 之后的请求处理链路（见 [API 服务](topic-api-server.md) 与 [serve 启动流程](topic-serve-startup.md)）；模型下载的重试与校验细节（见 [模型下载](topic-model-download.md)）；`llama-server` 自身的命令行（它是子进程，参数由 `LlamaCppSupervisor` 拼，不是用户参数，见 [llama-server](topic-llama-server.md)）；IDE 扩展侧的 CLI（不在本仓库）。
 > **术语约定**：子命令（subcommand，写在 `tabby` 后面的第一个词，如 `serve`）；位置参数（positional，不带 `--` 的裸值）；参数解析器（clap，Rust 的库，把 `argv` 变成结构体）；隐藏参数（`hide = true`，能被使用但不出现在 `--help` 里）；feature（Cargo 的编译期开关，决定某段代码/某个参数是否被编译进二进制）；TABBY_ROOT（数据根目录，默认 `~/.tabby`，用环境变量 `TABBY_ROOT` 覆盖）。
@@ -570,7 +570,7 @@ flowchart LR
 | 5 | 端口冲突直接 panic 而不是可读报错 | 小瑕疵 | 在 `run_app` 把 `AddrInUse` 转成 `fatal!` + 提示换端口 |
 | 6 | 没有 `--config` / `--context-size` / `--num-gpu-layers` | 设计特性（配置走文件） | 若确有需求再评估，不要为个别场景加参数 |
 | 7 | `download` 不接受本地路径，而 `serve --model` 接受 | 设计特性（下载语义只对注册表 id 有意义） | 文档明确写出这条差异 |
-| 8 | `tabby-index-cli` 无 `gc` / 无 `--json` 输出 | 设计特性 | 见 [FAQ 与排障](../sourceReader/14-faq-troubleshooting.md) 的同类条目 |
+| 8 | `tabby-index-cli` 无 `gc` / 无 `--json` 输出 | 设计特性 | 索引维护的实际能力面见 [代码索引与检索](../sourceReader/11-代码索引与检索.md) §3.2 已知缺口 |
 | 9 | 真实索引上的只读打开未实测成功 | `[待运行验证]` | 在有写权限的环境下重跑 `inspect` |
 
 ### 3.3 修改联动清单、源码索引与关联文档
@@ -643,4 +643,4 @@ flowchart LR
 - [模型下载](topic-model-download.md)——`--model` 的 `download_model` 全链路、sha256 与分片。
 - [API 服务](topic-api-server.md)——`--no-webserver` 对路由集合的实际影响、`/v1/*` 鉴权。
 - [llama-server](topic-llama-server.md)——`-ngl`/`-np`/`-fa` 这些由 CLI 参数间接决定的子进程参数。
-- [FAQ 与排障](../sourceReader/14-faq-troubleshooting.md)——`tabby-index-cli` 无 `gc` 子命令等常见误解。
+- [代码索引与检索](../sourceReader/11-代码索引与检索.md)——`tabby-index-cli` 的离线重建入口与索引维护能力面（含「无 `gc` 子命令」这类常见误解的落点）。

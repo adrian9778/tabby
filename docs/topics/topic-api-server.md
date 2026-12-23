@@ -1,8 +1,8 @@
 # 专题：API 服务（HTTP 接口全貌：REST / GraphQL / MCP / SSE / OpenAPI）
 
-> **代码基准**：`adrian@0f096c276`（2026-12-17 12:06 核对，工作区干净无未提交改动）。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff。
+> **代码基准**：`adrian@d48ed8f35`（2026-12-23 复核；旧核对 2026-12-17 12:06，工作区干净无未提交改动）。 本次（2026-12-21）按最新 skill 复核：调用链统一为「主流程图 → 编号白话讲解 → 单一锚点表」，锚点记法逐条校验；`crates/`、`ee/` 相对上一基准零 diff；2026-12-23 全库锚点复验通过，`crates/`、`ee/`、`python/`、`clients/` 相对旧基准零源码改动，本次仅修正定位与规范
 > **范围**：讲清 Tabby 对外暴露的**所有 HTTP 接口**——谁在什么条件下能调用、每个端点收什么发什么、失败看到什么状态码，以及代码里怎么把这些路由装出来（中间件顺序、鉴权、限流、超时、SSE 流式、OpenAPI 文档）。
-> **不覆盖**：MCP 协议内部细节（四个工具的响应预算、`source_id` 对齐）见 [MCP 代码搜索服务](topic-mcp-server.md)；`tabby serve` 整体启动顺序见 [serve 启动流程](topic-serve-startup.md)；一次对话从请求到落库的完整链路见 [对话生命周期](topic-chat-lifecycle.md)；GraphQL 全字段逐条展开见 [05-api-reference](../sourceReader/05-api-reference.md)。
+> **不覆盖**：MCP 协议内部细节（四个工具的响应预算、`source_id` 对齐）见 [MCP 代码搜索服务](topic-mcp-server.md)；`tabby serve` 整体启动顺序见 [serve 启动流程](topic-serve-startup.md)；一次对话从请求到落库的完整链路见 [对话生命周期](topic-chat-lifecycle.md)；GraphQL 全字段逐条展开见 [GraphQL 管理端](topic-graphql-admin.md)。
 > **术语**：**REST** = 用 HTTP 方法 + 路径表达操作的接口风格；**GraphQL** = 客户端自己声明要哪些字段的查询语言（Tabby EE 管理面用它）；**MCP** = Model Context Protocol，让 AI 客户端挂载外部工具的协议；**SSE** = Server-Sent Events，服务端单向推流（Chat 用它做打字机效果）；**OpenAPI** = 机器可读的接口说明书（Swagger UI 就是渲染它）；**Bearer token** = `Authorization: Bearer <token>` 这种携带凭证的方式。
 
 ---
@@ -100,7 +100,7 @@ flowchart TD
 
 **图下说明**：三条「短路」最容易被误判——
 
-1. **`/metrics` 走最左边那条路**：它是在两个 `.layer()` 之后才 `.route()` 上去的，axum 的 layer 只作用于**已存在**的路由，所以 `/metrics` **既不被 Prometheus 计数，也不被 CORS 包裹**（见 §2.4）。
+1. **`/metrics` 走最左边那条路**：它是在两个 `.layer()` 之后才 `.route()` 上去的，axum 的 layer 只作用于**已存在**的路由，所以 `/metrics` **既不被 Prometheus 计数，也不被 CORS 包裹**（见 §2.6）。
 2. 401 发生在业务代码之前，所以**日志里看不到任何 handler 记录**。
 3. 429 也一样，且**只有识别出用户身份才限流**，OSS 下永远不触发（OSS 没有用户概念）。
 4. **未匹配路径不是 404**：`ui` 上挂了 `.fallback(302 → /swagger-ui)`，所以随便打一个不存在的路径会被重定向（见 §2.8）。
@@ -495,11 +495,13 @@ flowchart LR
 
 - [ ] `config.server.completion_timeout` 的默认值未在本篇写死——它来自 `CompletionConfig::default()`，需要读 `tabby-common/src/config.rs` 确认（本篇未展开）。
 - [ ] `/v1beta/ingestion` 的请求体结构未展开（属于 ingestion 子系统，不是「API 服务」核心）。
-- [ ] GraphQL 的 43/62/5 计数来自旧文档，本篇未重新统计（属 `05-api-reference` 范围）。
+- [ ] GraphQL 的 43/62/5 计数来自旧文档，本篇未重新统计（该范围现由 [GraphQL 管理端](topic-graphql-admin.md) 承接）。
 - [ ] `distributed_tabby_layer` 在 worker 模式下的实际行为（`dispatch_request` 是否转发到远端）未验证。
 - [ ] `[待运行验证]` 各状态码在真实进程上的实测——本篇结论全部来自源码阅读，未起服务逐条打。
 
 ### 3.3 本篇相对旧文档的纠正
+
+> 「旧文档说法」指本库 2026-12-22 重建前的 `05-api-reference` 篇；该篇已不存在，其范围现由 [HTTP 接口与鉴权](../sourceReader/10-HTTP接口与鉴权.md) 与 [GraphQL 管理端](topic-graphql-admin.md) 承接。下表保留原始记录以便追溯。
 
 | 旧文档说法 | 纠正 |
 |---|---|

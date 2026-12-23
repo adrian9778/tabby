@@ -1,8 +1,8 @@
 # 专题：EE 管理面 GraphQL（/graphql）
 
 > **主题**：`/graphql` 端点的完整 schema 与 resolver——三个根类型（`Query`/`Mutation`/`Subscription`）下的字段全景、各业务域（users/repositories/settings/thread/analytics 等）对应的 resolver 服务、schema 的定义与装配、鉴权门禁如何挂在 resolver 上。
-> **代码基准**：adrian@25131952b（2026-12-22 复核）。工作区干净；`crates/`、`ee/` 相对文档旧基准 0f096c276 零 diff。所有行号相对锚点均为该提交实测。
-> **配套**：本文是 `topic-api-server.md` §1.5/§2.7 的逐域展开。端点/路由/中间件门禁的全局视图见该篇；本文只聚焦 `/graphql` 与 `/subscriptions` 的 schema 与 resolver。
+> **代码基准**：adrian@d48ed8f35（2026-12-23 复核）。工作区干净；`crates/`、`ee/` 相对文档旧基准 0f096c276 零 diff。所有行号相对锚点均为该提交实测；2026-12-23 全库锚点复验通过，`crates/`、`ee/`、`python/`、`clients/` 相对旧基准零源码改动，本次仅修正定位与规范
+> **配套**：本文是 [API 服务](topic-api-server.md) §1.5/§2.7 的逐域展开。端点/路由/中间件门禁的全局视图见该篇；本文只聚焦 `/graphql` 与 `/subscriptions` 的 schema 与 resolver。
 
 ---
 
