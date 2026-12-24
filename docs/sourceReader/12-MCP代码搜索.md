@@ -207,7 +207,7 @@ sequenceDiagram
     participant Routes as routes
     participant Endpoint as endpoint
     participant Token as require_token
-    participant Details as server_details
+    participant ServerDetails as server_details
     participant Handler as SearchHandler
 
     Main->>Routes: routes(config, code_search)
@@ -223,7 +223,7 @@ sequenceDiagram
         else 唯一
             Routes->>Routes: ⑤ Repo{name, root, source_id}
             Routes->>Endpoint: endpoint(path, repos, code, token)
-            Endpoint->>Details: server_details(repos, code.is_some())
+            Endpoint->>ServerDetails: server_details(repos, code.is_some())
             Endpoint->>Handler: SearchHandler{repos, code}.to_mcp_server_handler()
             Endpoint->>Endpoint: ⑥ 组装 Router + require_token layer + enable_json_response=false
             Endpoint-->>Routes: 单仓库 Router

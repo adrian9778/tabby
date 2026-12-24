@@ -364,14 +364,14 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A[/v1/health 请求] --> B[health_check 处理函数]
+    A[/"v1/health 请求"/] --> B[health_check 处理函数]
     B --> C{HealthState 状态}
     C --> D[models: Vec<ModelInfo>]
     C --> E[device: String]
     C --> F[web_server: Boolean]
     C --> G[has_completion_model: Boolean]
     C --> H[has_chat_model: Boolean]
-    D --> I[ModelInfo { name, model_type, supported_models[] }]
+    D --> I["ModelInfo { name, model_type, supported_models[] }"]
     I --> J[来自配置 HttpModelConfig]
     I --> K[不含本地模型路径]
     E --> L[来自 DeviceConfig]
