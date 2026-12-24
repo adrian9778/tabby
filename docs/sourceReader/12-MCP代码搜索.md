@@ -90,8 +90,8 @@ flowchart TD
     E --> F[url_slug 显示名转 slug]
     F --> G{slug 已存在?}
     G -->|是| H[warn 跳过该仓库]
-    G -->|否| I[构造 Repo{name, root, source_id}]
-    I --> J[endpoint 生成 /mcp/{slug} 路由]
+    G -->|否| I["构造 Repo{name, root, source_id}"]
+    I --> J["endpoint 生成 /mcp/{slug} 路由"]
     J --> K[挂载 require_token 中间件]
     K --> L[挂载 SearchHandler 处理器]
     L --> M[enable_json_response=false]

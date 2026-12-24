@@ -338,7 +338,7 @@ flowchart TD
     B -->|否| C[不挂任何 MCP 路由]
     B -->|是| D{配置里至少有一个仓库}
     D -->|否| C
-    D -->|是| E[挂载 /mcp/{repo} /mcp/all]
+    D -->|是| E["挂载 /mcp/{repo} /mcp/all"]
     E --> F[请求进来]
     F --> G{请求头带 Authorization: Bearer <token>}
     G -->|否| H[401 Unauthorized]
